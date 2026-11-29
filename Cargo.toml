@@ -60,7 +60,7 @@ ndarray = { version = "0.17.1", features = ["rayon", "serde"] }
 ## fpcoa = { git = "https://github.com/jianshu93/fpcoa" }
 fpcoa = "0.1.2"
 
-cudarc = { version = "0.18.1", features = [
+cudarc = { version = "0.19.10", features = [
     "driver",
     "nvrtc",
     "cuda-version-from-build-system"], optional = true }
