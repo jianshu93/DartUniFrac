@@ -49,3 +49,63 @@ jobs:
       - run: rustup toolchain install stable --profile minimal
       - run: sudo apt-get update && sudo apt-get install -y valgrind
       - run: make ctest leaks
+
+  # The C API for duckdb-miint's WASM build, on miint's pins: the Rust and
+  # emsdk versions below, which the Makefile reads from the environment. A
+  # plain release build: miint's own build adds wasm exception-handling flags,
+  # which this job doesn't reproduce. Then the library suites on wasm32-wasip1
+  # under wasmtime: the only run of the tests where usize is 32 bits. tab-hash's
+  # build script compiles C, with emsdk's emcc for emscripten, and its clang
+  # and sysroot for wasip1. `make wasm` runs first, because emcc's first run
+  # fills that sysroot. setup-emsdk exports EMSDK, and both targets check it.
+  wasm:
+    name: WASM (emscripten build, wasip1 tests)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      WASM_RUST: "1.96.0"
+      EMSDK_VERSION: "6.0.9"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$WASM_RUST" --profile minimal --target wasm32-unknown-emscripten,wasm32-wasip1
+      - uses: emscripten-core/setup-emsdk@4528d102f7230f0e7b276855c01ea1159be0e984 # v16
+        with:
+          version: ${{ env.EMSDK_VERSION }}
+      - uses: bytecodealliance/actions/wasmtime/setup@9152e710e9f7182e4c29ad218e4f335a7b203613 # v1.1.3
+        with:
+          version: "46.0.1"
+      - run: make wasm
+      - run: make wasm-test
+
+  # cargo-deny over the library crates, through capi's manifest; deny.toml says
+  # why the CLI is out of scope. Licences, bans and sources block. Advisories
+  # don't: a new advisory against a dependency must not turn this repository's
+  # CI red with no change here, and they are reported even when the first step
+  # fails. RUSTUP_TOOLCHAIN keeps the action's container from installing the
+  # nightly that rust-toolchain.toml pins.
+  deny:
+    name: cargo deny (library crates)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          manifest-path: crates/dartunifrac-capi/Cargo.toml
+          arguments: --locked --all-features
+          command-arguments: licenses bans sources
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        with:
+          manifest-path: crates/dartunifrac-capi/Cargo.toml
+          arguments: --locked --all-features
+          command-arguments: advisories
