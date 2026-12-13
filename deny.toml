@@ -1,0 +1,61 @@
+# cargo-deny configuration for the library crates: dartunifrac-core, -arrow and -capi.
+# They are checked through capi's manifest, which depends on the other two:
+#
+#     cargo deny --manifest-path crates/dartunifrac-capi/Cargo.toml check
+#
+# (`make deny`). The CLI, the root package, is out of scope: its LGPL-3.0 (newick,
+# sorbus) and HDF5 (hdf5-metno-src) dependencies are its own licensing choice.
+
+[advisories]
+version = 2
+yanked = "deny"
+# Report unmaintained and unsound crates anywhere in the graph, not only direct
+# dependencies ("workspace"). cargo-deny 0.22 made "workspace" the unmaintained
+# default, and it is the unsound default in 0.19 and 0.22.
+unmaintained = "all"
+unsound = "all"
+# These versions were already pinned in Cargo.lock before the C API work began
+# (2141b88), and the CLI builds from the same lock, so updating one changes the CLI's
+# dependencies too. They are flagged in the pull request that added this file, not
+# updated here.
+ignore = [
+    { id = "RUSTSEC-2026-0204", reason = "crossbeam-epoch 0.9.18, through rayon; shared with the CLI. Fixed in 0.9.20" },
+    { id = "RUSTSEC-2026-0649", reason = "serde_json 1.0.150: in the libraries only through cbindgen, capi's build-dependency; the CLI has it through fpcoa -> annembed -> bson. Fixed in 1.0.157" },
+    { id = "RUSTSEC-2026-0650", reason = "serde_json 1.0.150, as for RUSTSEC-2026-0649" },
+    { id = "RUSTSEC-2026-0659", reason = "serde_json 1.0.150, as for RUSTSEC-2026-0649" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained in every version, so no update clears it; arrow-array depends on it. The CLI has it only through its intel-mkl-static feature (ocipkg)" },
+]
+
+[licenses]
+# Exactly the licences the libraries need. Every other crate is MIT or Apache-2.0, or
+# offers one of them.
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-3-Clause", # mt19937, through the clarification below
+    "CC0-1.0",      # tiny-keccak, through arrow-array -> ahash -> const-random
+    "Unicode-3.0",  # unicode-ident is (MIT OR Apache-2.0) AND Unicode-3.0
+]
+# MPL-2.0 for cbindgen alone: it is capi's build-dependency, which writes the header and
+# isn't linked. Any other MPL-2.0 crate fails.
+exceptions = [
+    { crate = "cbindgen", allow = ["MPL-2.0"] },
+]
+
+# mt19937 (through dartminhash) has no `license` field. Its LICENSE file is Matsumoto
+# and Nishimura's BSD-3-Clause text, which the hash identifies. If the file changes, the
+# clarification stops applying: cargo-deny warns `no-license-field` again and takes the
+# licence from scanning the text, which by itself doesn't fail.
+[[licenses.clarify]]
+crate = "mt19937"
+expression = "BSD-3-Clause"
+license-files = [{ path = "LICENSE", hash = 0xc4febd6d }]
+
+[bans]
+# Duplicate versions (getrandom, rand_core, winnow and others) come from what our
+# dependencies require; report them, don't block on them.
+multiple-versions = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
