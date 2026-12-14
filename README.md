@@ -14,6 +14,15 @@
 This crate provides an efficient implementation of the newly invented ***DartUniFrac*** algorithm for large-scale [UniFrac](https://en.wikipedia.org/wiki/UniFrac) computation (weighted and unweighted). We named this new algorithm DartUniFrac because the key step is to use [DartMinHash](https://arxiv.org/abs/2005.11547) or Efficient Rejection Sampling (or [ERS](https://ojs.aaai.org/index.php/AAAI/article/view/16543)) on branches and the DartMinHash/ERS algorithm is about "Among the first r darts thrown, return those hitting $x_i$". B-bits idea from [B-bits MinHash](https://dl.acm.org/doi/abs/10.1145/1772690.1772759) can be used to reduce DartMinHash sketch space and accelerate computation. 
 
 
+This animate describes how it worked:
+<p align="center"> 
+  <img src="DartUniFrac.gif" width="800" alt="DartUniFrac demonstration">
+</p>
+
+
+See detailed animation [here](https://jianshu93.github.io/site-assets/dartunifrac.html)
+
+
 ## Quick install and usage 
 On Linux or MacOS (CPU)
 ```bash
