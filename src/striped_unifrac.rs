@@ -43,24 +43,28 @@ use succparen::{
 use std::simd::Simd;
 
 
-#[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+#[cfg(feature = "rocm")]
+mod rocm;
+
+#[cfg(any(feature = "cuda", feature = "rocm", all(feature = "metal", target_os = "macos")))]
 mod stripe_common;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 mod stripe_cu;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod stripe_metal;
 
 
-#[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+#[cfg(any(feature = "cuda", feature = "rocm", all(feature = "metal", target_os = "macos")))]
 use crate::stripe_common::InputTable;
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use crate::stripe_cu::{
     GpuOptions,
     unifrac_striped_unweighted_gpu,
     unifrac_striped_weighted_gpu,
 };
 
+#[cfg(not(feature = "rocm"))]
 fn gpu_available() -> bool {
     #[cfg(feature = "cuda")]
     {
@@ -1490,8 +1494,8 @@ fn main() -> Result<()> {
     env_logger::Builder::from_default_env().init();
     log::info!("logger initialized from default environment");
 
-    let m = Command::new("unifrac-rs")
-        .version("0.3.2")
+    let cmd = Command::new("unifrac-rs")
+        .version(env!("CARGO_PKG_VERSION"))
         .about("Striped UniFrac via Optimal Balanced Parenthesis")
         .after_help(UNIFRAC_CITATIONS)
         .after_long_help(UNIFRAC_CITATIONS)
@@ -1567,8 +1571,12 @@ fn main() -> Result<()> {
                 .args(["weighted", "generalized", "variance_adjusted"])
                 .required(false)
                 .multiple(false),
-        )
-        .get_matches();
+        );
+    #[cfg(feature = "rocm")]
+    let cmd = cmd.arg(Arg::new("cpu").long("cpu")
+        .help("Use the CPU for reference distances without querying HIP")
+        .action(ArgAction::SetTrue));
+    let m = cmd.get_matches();
 
     let tree_file = m.get_one::<String>("tree").unwrap();
     let out_file = m.get_one::<String>("output").unwrap();
@@ -1598,9 +1606,17 @@ fn main() -> Result<()> {
         .unwrap();
 
 
+    #[cfg(not(feature = "rocm"))]
     let use_gpu = gpu_available();
+    #[cfg(feature = "rocm")]
+    let use_gpu = if m.get_flag("cpu") || generalized || variance_adjusted || (weighted && raw_counts) {
+        false
+    } else {
+        rocm::require_devices()?;
+        true
+    };
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     let gpu_opts = GpuOptions {
         devices: Vec::new(),   // empty => stripe_cu.rs auto-picks how many GPUs to use
         block_rows: 1024,
@@ -1609,9 +1625,9 @@ fn main() -> Result<()> {
     };
 
     if use_gpu {
-        log::info!("CUDA detected -> using GPU striped implementation");
+        log::info!("Using GPU striped implementation");
     } else {
-        log::info!("No CUDA (or gpu feature off) -> using CPU striped implementation");
+        log::info!("Using CPU striped implementation");
     }
     // load tree
     let raw = std::fs::read_to_string(tree_file).context("read newick")?;
@@ -1864,7 +1880,7 @@ fn main() -> Result<()> {
             };
 
             if use_gpu && !raw_counts {
-                #[cfg(feature = "cuda")]
+                #[cfg(any(feature = "cuda", feature = "rocm"))]
                 {
                     let table = InputTable::DenseCounts(&counts);
                     unifrac_striped_weighted_gpu(
@@ -1878,7 +1894,7 @@ fn main() -> Result<()> {
                         gpu_opts.clone(),
                     )?
                 }
-                #[cfg(all(not(feature = "cuda"), feature = "metal", target_os = "macos"))]
+                #[cfg(all(not(any(feature = "cuda", feature = "rocm")), feature = "metal", target_os = "macos"))]
                 {
                     let table = InputTable::DenseCounts(&counts);
                     stripe_metal::unifrac_striped_weighted_metal(
@@ -1886,7 +1902,7 @@ fn main() -> Result<()> {
                     )?
                 }
                 #[cfg(all(
-                    not(feature = "cuda"),
+                    not(any(feature = "cuda", feature = "rocm")),
                     not(all(feature = "metal", target_os = "macos"))
                 ))]
                 {
@@ -1919,7 +1935,7 @@ fn main() -> Result<()> {
             };
 
             if use_gpu && !raw_counts {
-                #[cfg(feature = "cuda")]
+                #[cfg(any(feature = "cuda", feature = "rocm"))]
                 {
                     let table = InputTable::Csr {
                         indptr: &indptr,
@@ -1937,7 +1953,7 @@ fn main() -> Result<()> {
                         gpu_opts.clone(),
                     )?
                 }
-                #[cfg(all(not(feature = "cuda"), feature = "metal", target_os = "macos"))]
+                #[cfg(all(not(any(feature = "cuda", feature = "rocm")), feature = "metal", target_os = "macos"))]
                 {
                     let table = InputTable::Csr {
                         indptr: &indptr,
@@ -1949,7 +1965,7 @@ fn main() -> Result<()> {
                     )?
                 }
                 #[cfg(all(
-                    not(feature = "cuda"),
+                    not(any(feature = "cuda", feature = "rocm")),
                     not(all(feature = "metal", target_os = "macos"))
                 ))]
                 {
@@ -2002,7 +2018,7 @@ fn main() -> Result<()> {
             }
         }
         if use_gpu {
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
             {
                 unifrac_striped_unweighted_gpu(
                     &post,
@@ -2013,14 +2029,14 @@ fn main() -> Result<()> {
                     gpu_opts.clone(),
                 )?
             }
-            #[cfg(all(not(feature = "cuda"), feature = "metal", target_os = "macos"))]
+            #[cfg(all(not(any(feature = "cuda", feature = "rocm")), feature = "metal", target_os = "macos"))]
             {
                 stripe_metal::unifrac_striped_unweighted_metal(
                     &post, &kids, &lens, &leaf_ids, masks,
                 )?
             }
             #[cfg(all(
-                not(feature = "cuda"),
+                not(any(feature = "cuda", feature = "rocm")),
                 not(all(feature = "metal", target_os = "macos"))
             ))]
             {

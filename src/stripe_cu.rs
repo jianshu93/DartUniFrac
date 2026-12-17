@@ -1,30 +1,30 @@
 //! stripe_cu.rs
-//! CUDA offload for Striped UniFrac (unweighted + weighted normalized only).
+//! CUDA and ROCm offload for Striped UniFrac (unweighted + weighted normalized only).
 //!
 //! This version:
 //! - Keeps the existing unweighted tile kernel.
-//! - Uses a weighted normalized CUDA path based on diagonal distance stripes and branch batches.
+//! - Uses a weighted normalized GPU path based on diagonal distance stripes and branch batches.
 //! - Avoids sparse atomics and avoids per-rectangular-tile row-map rebuild/copy.
 //! - Uses the min-sum identity:
 //!     den(i,j) = sample_sum[i] + sample_sum[j]
 //!     d(i,j) = 1 - 2 * sum_v(len[v] * min(p[v,i], p[v,j])) / den(i,j)
 //!
 //! NOTE:
-//! - Requires `--features cuda` and `cudarc`.
+//! - Requires the cuda or rocm feature.
 //! - Weighted GPU assumes normalized weighted UniFrac (alpha=1).
 
+#[cfg(feature = "cuda")]
+use cudarc::driver::{CudaContext as GpuContext, CudaSlice as DeviceSlice, LaunchConfig, PushKernelArg};
+#[cfg(feature = "rocm")]
+use crate::rocm::{GpuContext, DeviceSlice, LaunchConfig};
 use anyhow::{bail, Context, Result};
 use bitvec::{order::Lsb0, vec::BitVec};
-use cudarc::driver::{CudaContext, CudaSlice, LaunchConfig};
-use cudarc::driver::PushKernelArg;
-use cudarc::nvrtc::compile_ptx;
 use log::info;
 use rayon::prelude::*;
 use std::ptr::NonNull;
 use crate::stripe_common::{
     InputTable, Stripe, build_stripe_csr_compact, build_stripe_dense_compact,
-    merge_intersection_u32_into, merge_union_u32_into, scatter_upper_matrix_to_host,
-    sort_stripe_compact,
+    scatter_upper_matrix_to_host,
     DistPtr, build_unweighted_node_bits_and_active, extract_words_into,
     merge_union_sorted_usize, see_scatter_tile_to_host,
 };
@@ -55,7 +55,7 @@ impl Default for GpuOptions {
 }
 
 pub fn device_count() -> Result<usize> {
-    Ok(CudaContext::device_count()? as usize)
+    Ok(GpuContext::device_count()? as usize)
 }
 
 
@@ -83,12 +83,12 @@ pub fn unifrac_striped_unweighted_gpu(
         .flat_map(|bi| (bi..nblk).map(move |bj| (bi, bj)))
         .collect();
 
-    let dist = Arc::new(vec![0.0f64; nsamp * nsamp]);
-    let out_ptr: DistPtr = DistPtr(unsafe { NonNull::new_unchecked(dist.as_ptr() as *mut f64) });
+    let mut dist = vec![0.0f64; nsamp.checked_mul(nsamp).context("matrix size overflow")?];
+    let out_ptr: DistPtr = DistPtr(NonNull::new(dist.as_mut_ptr()).unwrap());
 
     let devices = pick_devices(&opts, pairs.len())?;
     if devices.is_empty() {
-        bail!("GPU requested but no CUDA devices available");
+        bail!("GPU requested but no GPU devices available");
     }
 
     info!(
@@ -101,7 +101,7 @@ pub fn unifrac_striped_unweighted_gpu(
         devices
     );
 
-    let ptx = Arc::new(compile_ptx(KERNEL_SRC).context("nvrtc compile PTX")?);
+    let image = Arc::new(kernel_image()?);
 
     let node_bits = Arc::new(node_bits);
     let active_per_strip = Arc::new(active_per_strip);
@@ -110,27 +110,28 @@ pub fn unifrac_striped_unweighted_gpu(
 
     let ng = devices.len();
 
-    thread::scope(|scope| {
+    thread::scope(|scope| -> Result<()> {
+        let mut workers = Vec::new();
         for (widx, &dev_id) in devices.iter().enumerate() {
             let pairs = Arc::clone(&pairs);
             let node_bits = Arc::clone(&node_bits);
             let active_per_strip = Arc::clone(&active_per_strip);
             let lens_arc = Arc::clone(&lens_arc);
-            let ptx = Arc::clone(&ptx);
+            let image = Arc::clone(&image);
 
-            scope.spawn(move || {
+            workers.push(scope.spawn(move || {
                 let inner = || -> Result<()> {
-                    let ctx = CudaContext::new(dev_id)?;
+                    let ctx = GpuContext::new(dev_id)?;
                     let stream = ctx.default_stream();
 
-                    let module = ctx.load_module((*ptx).clone())?;
+                    let module = ctx.load_module(Clone::clone(image.as_ref()))?;
                     let f_unw = module
                         .load_function("unifrac_unweighted_tile_u64")
                         .context("load kernel unifrac_unweighted_tile_u64")?;
 
                     // Output tile buffer: blk*blk (max)
                     let max_elems = blk * blk;
-                    let mut d_out: CudaSlice<f32> = stream.alloc_zeros(max_elems)?;
+                    let mut d_out: DeviceSlice<f32> = stream.alloc_zeros(max_elems)?;
                     let mut h_out = vec![0.0f32; max_elems];
 
                     let n_i32 = nsamp as i32;
@@ -184,9 +185,9 @@ pub fn unifrac_striped_unweighted_gpu(
                         // Per-tile allocs here are still present (bits_a/b + lens_v),
                         // but these are host-side; device allocs are via clone_htod.
                         // (If you want, we can also reuse d_bits buffers similarly.)
-                        let d_bits_a: CudaSlice<u64> = stream.clone_htod(bits_a.as_slice())?;
-                        let d_bits_b: CudaSlice<u64> = stream.clone_htod(bits_b.as_slice())?;
-                        let d_lens: CudaSlice<f32> = stream.clone_htod(lens_v.as_slice())?;
+                        let d_bits_a: DeviceSlice<u64> = stream.clone_htod(bits_a.as_slice())?;
+                        let d_bits_b: DeviceSlice<u64> = stream.clone_htod(bits_b.as_slice())?;
+                        let d_lens: DeviceSlice<f32> = stream.clone_htod(lens_v.as_slice())?;
 
                         let num_nodes_i32 = nodes_u.len() as i32;
                         let words_a_i32 = words_a as i32;
@@ -233,26 +234,28 @@ pub fn unifrac_striped_unweighted_gpu(
                     Ok(())
                 };
 
-                if let Err(e) = inner() {
-                    panic!("GPU worker dev={} failed: {e:?}", dev_id);
-                }
-            });
+                inner().with_context(|| format!("GPU worker on device {dev_id} failed"))
+            }));
         }
-    });
+        for worker in workers {
+            worker.join().map_err(|_| anyhow::anyhow!("GPU worker panicked"))??;
+        }
+        Ok(())
+    })?;
 
     info!(
         "GPU(unweighted): total wall time {} ms",
         t_all.elapsed().as_millis()
     );
 
-    Ok(Arc::try_unwrap(dist).unwrap())
+    Ok(dist)
 }
 
 // Public API: Weighted GPU (normalized only)
 //
 // This version keeps the diagonal-distance-stripe structure, but fixes the
 // previous dense branch-batch scan.  For each branch batch it builds a compact
-// per-sample bitset over the branch rows in that batch.  A CUDA thread assigned
+// per-sample bitset over the branch rows in that batch.  A GPU thread assigned
 // to sample pair (k,l) first intersects the two bitsets and only visits branch
 // rows present in BOTH samples.  This preserves the normalized weighted UniFrac
 // min-sum identity while avoiding a dense scan over every branch in every batch.
@@ -286,6 +289,9 @@ pub fn unifrac_striped_weighted_gpu(
         );
     }
 
+    if nsamp == 1 {
+        return Ok(vec![0.0]); // No off-diagonal work to dispatch.
+    }
     let total = lens.len();
 
     // parent[]
@@ -310,7 +316,7 @@ pub fn unifrac_striped_weighted_gpu(
 
     let devices = pick_devices(&opts, nsamp.saturating_sub(1))?;
     if devices.is_empty() {
-        bail!("GPU requested but no CUDA devices available");
+        bail!("GPU requested but no GPU devices available");
     }
 
     info!(
@@ -323,7 +329,7 @@ pub fn unifrac_striped_weighted_gpu(
         devices
     );
 
-    let ptx = Arc::new(compile_ptx(KERNEL_SRC).context("nvrtc compile PTX")?);
+    let image = kernel_image()?;
 
     let dense_counts: Option<Arc<Vec<Vec<f64>>>> = match table {
         InputTable::DenseCounts(c) => Some(Arc::new(c.to_vec())),
@@ -436,7 +442,12 @@ pub fn unifrac_striped_weighted_gpu(
         .filter(|&(v, &cnt)| cnt == 1 && lens_f32[v] > 0.0)
         .count();
 
-    let branch_batch: usize = std::env::var("UNIFRAC_CUDA_BRANCH_BATCH")
+    let batch_var = if cfg!(feature = "rocm") {
+        "UNIFRAC_ROCM_BRANCH_BATCH"
+    } else {
+        "UNIFRAC_CUDA_BRANCH_BATCH"
+    };
+    let branch_batch: usize = std::env::var(batch_var)
         .ok()
         .and_then(|x| x.parse::<usize>().ok())
         .unwrap_or(2048)
@@ -454,16 +465,16 @@ pub fn unifrac_striped_weighted_gpu(
     let sample_sums = Arc::new(sample_sums);
     let lens_f32 = Arc::clone(&lens_f32);
 
-    let dist = Arc::new(vec![0.0f64; nsamp * nsamp]);
-    let out_ptr = DistPtr(unsafe { NonNull::new_unchecked(dist.as_ptr() as *mut f64) });
+    let mut dist = vec![0.0f64; nsamp.checked_mul(nsamp).context("matrix size overflow")?];
+    let out_ptr = DistPtr(NonNull::new(dist.as_mut_ptr()).unwrap());
 
     // Single-GPU resident output matrix.  Multiple GPUs would require splitting
     // diagonal ranges or reducing shared-min matrices, which is intentionally not
     // done here.
     let dev_id = devices[0];
-    let ctx = CudaContext::new(dev_id)?;
+    let ctx = GpuContext::new(dev_id)?;
     let stream = ctx.default_stream();
-    let module = ctx.load_module((*ptx).clone())?;
+    let module = ctx.load_module(image)?;
     let f_accum = module
         .load_function("unifrac_weighted_diag_accum_minsum_bitset_f32")
         .context("load kernel unifrac_weighted_diag_accum_minsum_bitset_f32")?;
@@ -474,8 +485,8 @@ pub fn unifrac_striped_weighted_gpu(
     let matrix_elems = nsamp
         .checked_mul(nsamp)
         .context("nsamp*nsamp overflow for weighted GPU matrix")?;
-    let mut d_shared: CudaSlice<f32> = stream.alloc_zeros(matrix_elems)?;
-    let d_sample_sums: CudaSlice<f32> = stream.clone_htod(sample_sums.as_slice())?;
+    let mut d_shared: DeviceSlice<f32> = stream.alloc_zeros(matrix_elems)?;
+    let d_sample_sums: DeviceSlice<f32> = stream.clone_htod(sample_sums.as_slice())?;
 
     let n_i32 = nsamp as i32;
     let block_x = opts.block_dim_x.max(1);
@@ -527,9 +538,9 @@ pub fn unifrac_striped_weighted_gpu(
             }
         }
 
-        let d_emb: CudaSlice<f32> = stream.clone_htod(h_emb.as_slice())?;
-        let d_lens_batch: CudaSlice<f32> = stream.clone_htod(h_lens.as_slice())?;
-        let d_masks: CudaSlice<u64> = stream.clone_htod(h_masks.as_slice())?;
+        let d_emb: DeviceSlice<f32> = stream.clone_htod(h_emb.as_slice())?;
+        let d_lens_batch: DeviceSlice<f32> = stream.clone_htod(h_lens.as_slice())?;
+        let d_masks: DeviceSlice<u64> = stream.clone_htod(h_masks.as_slice())?;
 
         let cur_i32 = cur as i32;
         let words_i32 = words_per_sample as i32;
@@ -601,222 +612,22 @@ pub fn unifrac_striped_weighted_gpu(
         t_all.elapsed().as_millis()
     );
 
-    Ok(Arc::try_unwrap(dist).unwrap())
+    Ok(dist)
 }
 
-// CUDA kernels 
-
-const KERNEL_SRC: &str = r#"
-extern "C" __global__
-void unifrac_unweighted_tile_u64(
-    const unsigned long long* __restrict__ bitsA,
-    const unsigned long long* __restrict__ bitsB,
-    const float* __restrict__ lens,
-    int num_nodes,
-    int wordsA,
-    int wordsB,
-    int n,
-    int i0,
-    int j0,
-    int bw,
-    int bh,
-    int only_upper,
-    float* __restrict__ out
-){
-    int jj = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-    int ii = (int)(blockIdx.y * blockDim.y + threadIdx.y);
-    if (ii >= bw || jj >= bh) return;
-
-    int gi = i0 + ii;
-    int gj = j0 + jj;
-    if (gi >= n || gj >= n) return;
-
-    if (only_upper && gj <= gi) return;
-    if (gi == gj) return;
-
-    int wi = ii >> 6;
-    int wj = jj >> 6;
-    unsigned long long mi = 1ULL << (ii & 63);
-    unsigned long long mj = 1ULL << (jj & 63);
-
-    float u = 0.0f;
-    float s = 0.0f;
-
-    for (int v = 0; v < num_nodes; ++v) {
-        float len = lens[v];
-        if (len <= 0.0f) continue;
-
-        unsigned long long a = bitsA[(size_t)v * (size_t)wordsA + (size_t)wi];
-        unsigned long long b = bitsB[(size_t)v * (size_t)wordsB + (size_t)wj];
-
-        int a_set = ((a & mi) != 0ULL);
-        int b_set = ((b & mj) != 0ULL);
-
-        if (a_set | b_set) {
-            u += len;
-            if (a_set & b_set) s += len;
-        }
-    }
-
-    float d = 0.0f;
-    if (u > 0.0f) d = 1.0f - (s / u);
-    out[(size_t)ii * (size_t)bh + (size_t)jj] = d;
+#[cfg(feature = "cuda")]
+fn kernel_image() -> Result<cudarc::nvrtc::Ptx> {
+    cudarc::nvrtc::compile_ptx(KERNEL_SRC).context("nvrtc compile PTX")
 }
 
-extern "C" __global__
-void unifrac_weighted_tile_minsum_f32(
-    const float* __restrict__ rowsA,
-    const float* __restrict__ rowsB,
-    const float* __restrict__ lens_all,
-    const float* __restrict__ sample_sums,
-    const unsigned int* __restrict__ common_nodes,
-    const int* __restrict__ mapA,
-    const int* __restrict__ mapB,
-    int num_common,
-    int bw,
-    int bh,
-    int i0,
-    int j0,
-    int only_upper,
-    float* __restrict__ out
-){
-    int jj = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-    int ii = (int)(blockIdx.y * blockDim.y + threadIdx.y);
-    if (ii >= bw || jj >= bh) return;
-
-    int gi = i0 + ii;
-    int gj = j0 + jj;
-
-    if (only_upper && gj <= gi) return;
-    if (gi == gj) return;
-
-    float den = sample_sums[(size_t)gi] + sample_sums[(size_t)gj];
-    float minsum = 0.0f;
-
-    for (int k = 0; k < num_common; ++k) {
-        unsigned int nid = common_nodes[k];
-        float len = lens_all[(size_t)nid];
-        if (len <= 0.0f) continue;
-
-        int ra = mapA[k];
-        int rb = mapB[k];
-
-        float a = rowsA[(size_t)ra * (size_t)bw + (size_t)ii];
-        float b = rowsB[(size_t)rb * (size_t)bh + (size_t)jj];
-        float m = a < b ? a : b;
-        if (m > 0.0f) minsum += len * m;
-    }
-
-    float d = 0.0f;
-    if (den > 0.0f) {
-        d = 1.0f - (2.0f * minsum / den);
-        if (d < 0.0f) d = 0.0f;
-        if (d > 1.0f) d = 1.0f;
-    }
-    out[(size_t)ii * (size_t)bh + (size_t)jj] = d;
+#[cfg(feature = "rocm")]
+fn kernel_image() -> Result<&'static [u8]> {
+    Ok(include_bytes!(concat!(env!("OUT_DIR"), "/striped.hsaco")))
 }
 
 
-extern "C" __global__
-void unifrac_weighted_diag_accum_minsum_bitset_f32(
-    const float* __restrict__ emb,          // [num_nodes * n], branch-major
-    const float* __restrict__ lens_batch,   // [num_nodes]
-    const unsigned long long* __restrict__ masks, // [n * words_per_sample], bit r set iff emb[r,n] > 0
-    int num_nodes,
-    int words_per_sample,
-    int n,
-    float* __restrict__ shared              // [n * n], upper triangle accumulated min-sum
-){
-    int k = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-    int d = (int)(blockIdx.y * blockDim.y + threadIdx.y) + 1;
-    if (k >= n || d >= n) return;
-
-    int l = k + d;
-    if (l >= n) return;
-
-    const unsigned long long* mk = masks + (size_t)k * (size_t)words_per_sample;
-    const unsigned long long* ml = masks + (size_t)l * (size_t)words_per_sample;
-
-    float acc = 0.0f;
-    for (int w = 0; w < words_per_sample; ++w) {
-        unsigned long long common = mk[w] & ml[w];
-        while (common != 0ULL) {
-            int bit = __ffsll((long long)common) - 1;
-            int r = (w << 6) + bit;
-            if (r < num_nodes) {
-                float len = lens_batch[(size_t)r];
-                if (len > 0.0f) {
-                    size_t base = (size_t)r * (size_t)n;
-                    float a = emb[base + (size_t)k];
-                    float b = emb[base + (size_t)l];
-                    float m = a < b ? a : b;
-                    // Since r is in the intersection bitset, m should be >0;
-                    // keep the check for numerical/defensive safety.
-                    if (m > 0.0f) acc += len * m;
-                }
-            }
-            common &= (common - 1ULL);
-        }
-    }
-
-    shared[(size_t)k * (size_t)n + (size_t)l] += acc;
-}
-
-extern "C" __global__
-void unifrac_weighted_diag_accum_minsum_f32(
-    const float* __restrict__ emb,          // [num_nodes * n], branch-major
-    const float* __restrict__ lens_batch,   // [num_nodes]
-    const unsigned char* __restrict__ sample_has_batch, // [n], 1 if sample has any nonzero in this branch batch
-    int num_nodes,
-    int n,
-    float* __restrict__ shared              // [n * n], upper triangle accumulated min-sum
-){
-    int k = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-    int d = (int)(blockIdx.y * blockDim.y + threadIdx.y) + 1;
-    if (k >= n || d >= n) return;
-
-    int l = k + d;
-    if (l >= n) return;
-    if (sample_has_batch[(size_t)k] == 0 || sample_has_batch[(size_t)l] == 0) return;
-
-    float acc = 0.0f;
-    for (int r = 0; r < num_nodes; ++r) {
-        float len = lens_batch[(size_t)r];
-        if (len <= 0.0f) continue;
-        size_t base = (size_t)r * (size_t)n;
-        float a = emb[base + (size_t)k];
-        float b = emb[base + (size_t)l];
-        float m = a < b ? a : b;
-        if (m > 0.0f) acc += len * m;
-    }
-
-    shared[(size_t)k * (size_t)n + (size_t)l] += acc;
-}
-
-extern "C" __global__
-void unifrac_weighted_diag_normalize_f32(
-    const float* __restrict__ sample_sums,
-    int n,
-    float* __restrict__ shared_as_dist      // input: shared min-sum, output: distance
-){
-    int k = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-    int d = (int)(blockIdx.y * blockDim.y + threadIdx.y) + 1;
-    if (k >= n || d >= n) return;
-
-    int l = k + d;
-    if (l >= n) return;
-
-    size_t idx = (size_t)k * (size_t)n + (size_t)l;
-    float den = sample_sums[(size_t)k] + sample_sums[(size_t)l];
-    float val = 0.0f;
-    if (den > 0.0f) {
-        val = 1.0f - (2.0f * shared_as_dist[idx] / den);
-        if (val < 0.0f) val = 0.0f;
-        if (val > 1.0f) val = 1.0f;
-    }
-    shared_as_dist[idx] = val;
-}
-"#;
+#[cfg(feature = "cuda")]
+const KERNEL_SRC: &str = include_str!("kernels/striped.hip");
 
 // GPU selection
 
@@ -843,7 +654,7 @@ fn pick_devices(opts: &GpuOptions, tiles: usize) -> Result<Vec<usize>> {
         for &d in &opts.devices {
             if d >= visible {
                 bail!(
-                    "requested CUDA device {} but only {} devices available",
+                    "requested GPU device {} but only {} devices available",
                     d,
                     visible
                 );

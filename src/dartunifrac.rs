@@ -44,7 +44,10 @@ use succparen::{
 use fpcoa::{FpcoaOptions, pcoa_randomized_inplace_f32};
 use ndarray::{Array1, Array2};
 
-#[cfg(feature = "cuda")]
+#[cfg(feature = "rocm")]
+mod rocm;
+
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 mod disthamming_gpu;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod disthamming_metal;
@@ -2287,7 +2290,7 @@ fn main() -> Result<()> {
         .unwrap_or("🎯");
 
     let mut cmd = Command::new("dartunifrac")
-        .version("0.3.2")
+        .version(env!("CARGO_PKG_VERSION"))
         .about(format!("DartUniFrac: Approximate UniFrac via Weighted MinHash {dart}{dart}{dart}"))
         .after_help(UNIFRAC_CITATIONS)
         .after_long_help(UNIFRAC_CITATIONS)
@@ -2409,13 +2412,13 @@ fn main() -> Result<()> {
                 .help("Number of rows per chunk, streaming mode only")
                 .value_parser(clap::value_parser!(usize)),
         );
-    #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+    #[cfg(any(feature = "cuda", feature = "rocm", all(feature = "metal", target_os = "macos")))]
     {
         cmd = cmd
             .arg(
                 Arg::new("gpu-streaming")
                     .long("gpu-streaming")
-                    .help("Streaming the distance matrix to disk block by block; available with the 'cuda' or 'metal' feature")
+                    .help("Streaming the distance matrix to disk block by block; available with cuda, rocm or metal")
                     .action(clap::ArgAction::SetTrue),
             )
             .arg(
@@ -2434,6 +2437,13 @@ fn main() -> Result<()> {
             );
     }
 
+    #[cfg(feature = "rocm")]
+    let cmd = cmd
+        .arg(Arg::new("cpu").long("cpu")
+            .help("Use the CPU for reference distances without querying HIP")
+            .conflicts_with("gpu-streaming")
+            .action(clap::ArgAction::SetTrue))
+        .mut_arg("gpu-streaming", |arg| arg.conflicts_with("streaming"));
     let m = cmd.get_matches();
 
     let tree_file = m.get_one::<String>("tree").unwrap();
@@ -2449,6 +2459,12 @@ fn main() -> Result<()> {
     let compress = m.get_flag("compress");
     let pcoa = m.get_flag("pcoa");
     let stream = m.get_flag("streaming");
+    #[cfg(feature = "rocm")]
+    let amd_devices = if m.get_flag("cpu") || stream {
+        0 // --streaming explicitly selects the CPU writer.
+    } else {
+        rocm::require_devices()?
+    };
     let block = m.get_one::<usize>("block").copied();
     let succ = m.get_flag("succ");
     let bbits_in = *m.get_one::<u8>("bbits").unwrap();
@@ -2464,13 +2480,13 @@ fn main() -> Result<()> {
     };
     info!("bbits = {}", bbits);
 
-    #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+    #[cfg(any(feature = "cuda", feature = "rocm", all(feature = "metal", target_os = "macos")))]
     let gpu_streaming = m.get_flag("gpu-streaming");
 
-    #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+    #[cfg(any(feature = "cuda", feature = "rocm", all(feature = "metal", target_os = "macos")))]
     let tile_cols = *m.get_one::<usize>("tile-cols").unwrap();
 
-    #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+    #[cfg(any(feature = "cuda", feature = "rocm", all(feature = "metal", target_os = "macos")))]
     let tile_rows = *m.get_one::<usize>("tile-rows").unwrap();
 
     let threads = m
@@ -2585,7 +2601,7 @@ fn main() -> Result<()> {
     }
 
     // GPU streaming block (metal)
-    #[cfg(all(not(feature = "cuda"), feature = "metal", target_os = "macos"))]
+    #[cfg(all(not(any(feature = "cuda", feature = "rocm")), feature = "metal", target_os = "macos"))]
     if gpu_streaming {
         if pcoa {
             warn!("--pcoa is incompatible with --gpu-streaming; skipping PCoA.");
@@ -2642,7 +2658,7 @@ fn main() -> Result<()> {
     }
 
     // GPU streaming block
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     if gpu_streaming {
         if pcoa {
             warn!("--pcoa is incompatible with --gpu-streaming; skipping PCoA.");
@@ -2651,7 +2667,10 @@ fn main() -> Result<()> {
             warn!("--compress is ignored with --gpu-streaming; output is written as zstd already.");
         }
 
+        #[cfg(feature = "cuda")]
         let ng = disthamming_gpu::device_count().unwrap_or(0);
+        #[cfg(feature = "rocm")]
+        let ng = amd_devices;
         if ng == 0 {
             warn!(
                 "--gpu-streaming requested but no CUDA device found; falling back to normal path."
@@ -2732,12 +2751,17 @@ fn main() -> Result<()> {
     // Pairwise UniFrac (≈ 1 - Jaccard) via normalized Hamming on ID arrays.
     let dist = {
         let n = nsamp;
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
         {
-            match disthamming_gpu::device_count() {
-                Ok(ng) if ng >= 1 => {
+            #[cfg(feature = "cuda")]
+            let ng = disthamming_gpu::device_count().unwrap_or(0);
+            #[cfg(feature = "rocm")]
+            let ng = amd_devices;
+            match ng {
+                ng if ng >= 1 => {
                     log::info!(
-                        "CUDA detected ({} device{}). Computing pairwise distances on GPU{} …",
+                        "{} detected ({} device{}). Computing pairwise distances on GPU{} …",
+                        if cfg!(feature = "rocm") { "AMD" } else { "CUDA" },
                         ng,
                         if ng > 1 { "s" } else { "" },
                         if ng > 1 { "s" } else { "" }
@@ -2774,7 +2798,10 @@ fn main() -> Result<()> {
                     out
                 }
                 _ => {
+                    #[cfg(feature = "cuda")]
                     log::info!("CUDA not available (or not enabled). Falling back to CPU.");
+                    #[cfg(feature = "rocm")]
+                    log::info!("Using CPU reference distances (--cpu).");
 
                     let t2 = Instant::now();
                     let out: Vec<f32> = match &sketches {
@@ -2793,7 +2820,7 @@ fn main() -> Result<()> {
         }
 
 
-        #[cfg(all(not(feature = "cuda"), feature = "metal", target_os = "macos"))]
+        #[cfg(all(not(any(feature = "cuda", feature = "rocm")), feature = "metal", target_os = "macos"))]
         {
             if disthamming_metal::is_available() {
                 log::info!(
@@ -2847,7 +2874,7 @@ fn main() -> Result<()> {
                 dist
             }
         }
-        #[cfg(all(not(feature = "cuda"),
+        #[cfg(all(not(any(feature = "cuda", feature = "rocm")),
                   not(all(feature = "metal", target_os = "macos"))))]
         {
             let t2 = Instant::now();

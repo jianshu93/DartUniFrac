@@ -29,7 +29,10 @@ On Linux or MacOS (CPU)
 conda install -c bioconda -c conda-forge dartunifrac
 ```
 
-Linux only (GPU), NVIDIA driver version >=12.6 or later. 
+For AMD Instinct MI300 on Linux, see [ROCm build and validation](ROCM.md).
+Run `DARTUNIFRAC_BLAS=intel-mkl-static bash scripts/test_mi300.sh` with ROCm loaded, or use `openblas-system` with system OpenBLAS. The MI300A build selects the 4×4 register tile automatically for `-s 2048 --bbits 16`.
+
+The NVIDIA Linux package requires driver support for CUDA 12.6 or later.
 
 ```bash
 conda install -c bioconda -c conda-forge dartunifrac-gpu

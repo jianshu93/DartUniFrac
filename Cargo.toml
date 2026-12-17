@@ -32,6 +32,16 @@ name = "striped_unifrac-metal"
 path = "src/striped_unifrac.rs"
 required-features = ["metal"]
 
+[[bin]]
+name = "dartunifrac-rocm"
+path = "src/dartunifrac.rs"
+required-features = ["rocm"]
+
+[[bin]]
+name = "striped_unifrac-rocm"
+path = "src/striped_unifrac.rs"
+required-features = ["rocm"]
+
 [dependencies]
 emojis = "0.7"
 anyhow = "1"
@@ -83,4 +93,5 @@ macos-accelerate = ["fpcoa/macos-accelerate"]
 
 stdsimd = []
 cuda = ["dep:cudarc"]
+rocm = []
 metal = ["dep:metal"]

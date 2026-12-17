@@ -1,18 +1,21 @@
-//! CUDA: in-memory pairwise (single/multi GPU) hamming & automatic streaming writer.
+//! CUDA and ROCm: in-memory pairwise (single/multi GPU) hamming & automatic streaming writer.
 //! Distances are stored as `f32` (float) to halve memory vs f64.
 //
 
-use anyhow::{bail, Context, Result};
-use cudarc::driver::{CudaContext, CudaSlice, DeviceRepr, LaunchConfig};
-use cudarc::nvrtc::compile_ptx;
-use cudarc::driver::PushKernelArg;
-use log::{debug, info, warn};
+#[cfg(feature = "rocm")]
+use crate::rocm::{DeviceRepr, DeviceSlice, GpuContext, LaunchConfig};
+use anyhow::{Context, Result, bail};
+#[cfg(feature = "cuda")]
+use cudarc::driver::{
+    CudaContext as GpuContext, CudaSlice as DeviceSlice, DeviceRepr, LaunchConfig, PushKernelArg,
+};
+use log::info;
+use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug)]
 pub enum SketchDType {
@@ -21,14 +24,25 @@ pub enum SketchDType {
     U64,
 }
 
-fn kernel_src_for(dtype: SketchDType) -> String {
+#[cfg(feature = "cuda")]
+fn kernel_image(dtype: SketchDType) -> Result<cudarc::nvrtc::Ptx> {
     let c_ty = match dtype {
         SketchDType::U16 => "unsigned short",
         SketchDType::U32 => "unsigned int",
         SketchDType::U64 => "unsigned long long",
     };
     // ELEM_T is used by the generic kernel. The u16-packed kernel uses u16 input explicitly.
-    format!("#define ELEM_T {}\n{}", c_ty, KERNEL_SRC)
+    Ok(cudarc::nvrtc::compile_ptx(&format!(
+        "#define ELEM_T {}\n{}",
+        c_ty, KERNEL_SRC
+    ))?)
+}
+
+// Packed entry points have fixed input types. The generic kernel uses
+// the default unsigned long long, so one code object covers all three widths.
+#[cfg(feature = "rocm")]
+fn kernel_image(_: SketchDType) -> Result<&'static [u8]> {
+    Ok(include_bytes!(concat!(env!("OUT_DIR"), "/hamming.hsaco")))
 }
 
 fn kernel_name_for(dtype: SketchDType) -> &'static str {
@@ -62,731 +76,348 @@ impl SketchElem for u64 {
 ///   via bit tricks + popcount.
 /// - `hamming_tile_u32_packed` packs 2×u32 into one u64 lane and counts mismatching u32 lanes
 ///   via simple 32-bit half checks.
-/// - Packed kernels use shared memory as u64 to reduce bandwidth pressure and avoid narrow-type
-///   shared-memory patholog
+/// - Packed kernels use u64 shared memory to reduce bandwidth pressure.
 /// NOTE: distances are `float` (f32) here.
 
-const KERNEL_SRC: &str = r#"
-#ifndef BK
-#define BK 64   // for generic kernel: elements per slab
-#endif
+#[cfg(feature = "cuda")]
+const KERNEL_SRC: &str = include_str!("kernels/hamming.hip");
 
-#ifndef STRIDE
-#define STRIDE (BK + 1)   // padding to reduce bank conflicts for 32/64-bit
-#endif
-
-#ifndef ELEM_T
-#define ELEM_T unsigned long long
-#endif
-
-// Generic kernel: ELEM_T compare
-extern "C" __global__
-void hamming_tile(
-    const ELEM_T* __restrict__ sketches, // [n*k], row-major
-    int n, int k,
-    int i0, int j0,
-    int bw, int bh,
-    float* __restrict__ out, // [bw*bh], row-major, ldo = bh
-    int only_upper // 1 => only write j>i, 0 => write full tile (including diagonal=0)
-){
-    const int jj = blockIdx.x * blockDim.x + threadIdx.x; // 0..bh-1
-    const int ii = blockIdx.y * blockDim.y + threadIdx.y; // 0..bw-1
-
-    const int i = i0 + ii;
-    const int j = j0 + jj;
-
-    extern __shared__ __align__(16) unsigned char smem_raw[];
-    ELEM_T* As = reinterpret_cast<ELEM_T*>(smem_raw);
-    ELEM_T* Bs = As + (size_t)blockDim.y * (size_t)STRIDE;
-
-    unsigned int diff = 0u;
-
-    const int tpb = blockDim.x * blockDim.y;
-    const int tid = threadIdx.y * blockDim.x + threadIdx.x;
-
-    for (int t0 = 0; t0 < k; t0 += BK) {
-        const int bk = min(BK, k - t0);
-
-        // Load A slab: blockDim.y rows × bk cols
-        const int totalA = blockDim.y * bk;
-        for (int idx = tid; idx < totalA; idx += tpb) {
-            const int r = idx / bk;
-            const int t = idx - r*bk;
-
-            const int tile_row_base = i0 + (int)blockIdx.y * (int)blockDim.y;
-            const int gi = tile_row_base + r;
-
-            ELEM_T val = (ELEM_T)0;
-            if ((gi >= i0) && (gi < i0 + bw) && (t0 + t) < k && gi < n) {
-                val = sketches[(size_t)gi * (size_t)k + (size_t)(t0 + t)];
-            }
-            As[(size_t)r * (size_t)STRIDE + (size_t)t] = val;
-        }
-
-        // Load B slab: blockDim.x cols × bk rows
-        const int totalB = blockDim.x * bk;
-        for (int idx = tid; idx < totalB; idx += tpb) {
-            const int c = idx / bk;
-            const int t = idx - c*bk;
-
-            const int tile_col_base = j0 + (int)blockIdx.x * (int)blockDim.x;
-            const int gj = tile_col_base + c;
-
-            ELEM_T val = (ELEM_T)0;
-            if ((gj >= j0) && (gj < j0 + bh) && (t0 + t) < k && gj < n) {
-                val = sketches[(size_t)gj * (size_t)k + (size_t)(t0 + t)];
-            }
-            Bs[(size_t)c * (size_t)STRIDE + (size_t)t] = val;
-        }
-
-        __syncthreads();
-
-        if (ii < bw && jj < bh) {
-            if (!(only_upper && j <= i) && (i != j)) {
-                const size_t arow = (size_t)threadIdx.y * (size_t)STRIDE;
-                const size_t brow = (size_t)threadIdx.x * (size_t)STRIDE;
-                #pragma unroll
-                for (int t = 0; t < bk; ++t) {
-                    diff += (As[arow + (size_t)t] != Bs[brow + (size_t)t]);
-                }
-            }
-        }
-
-        __syncthreads();
-    }
-
-    if (ii < bw && jj < bh) {
-        if (!(only_upper && j <= i)) {
-            out[(size_t)ii * (size_t)bh + (size_t)jj] =
-                (i == j) ? 0.0f : ((float)diff / (float)k);
-        }
-    }
-}
-
-// u16 packed helpers
-
-__device__ __forceinline__ unsigned long long pack_u16x4(const unsigned short* p) {
-    return  (unsigned long long)p[0]
-         | ((unsigned long long)p[1] << 16)
-         | ((unsigned long long)p[2] << 32)
-         | ((unsigned long long)p[3] << 48);
-}
-
-// counts the nonzero 16-bit lanes of x, i.e. the mismatching sketch ids.
-// clearing each lane's top bit first caps the addends at 0x7fff, so the add can never
-// carry out of a lane; a byte-wise zero test instead lets a borrow cross the lane
-// boundary and report a 0x01 byte as zero, undercounting mismatches.
-__device__ __forceinline__ unsigned mismatch_u16x4_from_xor(unsigned long long x) {
-    unsigned long long t =
-        ((x & 0x7fff7fff7fff7fffULL) + 0x7fff7fff7fff7fffULL) | x;
-    return (unsigned)__popcll(t & 0x8000800080008000ULL);
-}
-
-#ifndef BK16
-#define BK16 64  // number of packed u64 words per slab
-#endif
-
-#ifndef STRIDE16
-#define STRIDE16 (BK16 + 1)
-#endif
-
-extern "C" __global__
-void hamming_tile_u16_packed(
-    const unsigned short* __restrict__ sketches, // [n*k] u16, row-major
-    int n, int k,                                // k in u16 elements
-    int i0, int j0,
-    int bw, int bh,
-    float* __restrict__ out, // [bw*bh], row-major, ldo = bh
-    int only_upper
-){
-    const int jj = blockIdx.x * blockDim.x + threadIdx.x;
-    const int ii = blockIdx.y * blockDim.y + threadIdx.y;
-
-    const int i = i0 + ii;
-    const int j = j0 + jj;
-
-    const int k4   = (k >> 2);
-    const int krem = (k & 3);
-
-    extern __shared__ __align__(16) unsigned char smem_raw[];
-    unsigned long long* As = reinterpret_cast<unsigned long long*>(smem_raw);
-    unsigned long long* Bs = As + (size_t)blockDim.y * (size_t)STRIDE16;
-
-    unsigned int diff = 0u;
-
-    const int tpb = blockDim.x * blockDim.y;
-    const int tid = threadIdx.y * blockDim.x + threadIdx.x;
-
-    for (int t0 = 0; t0 < k4; t0 += BK16) {
-        const int bk = min(BK16, k4 - t0);
-
-        const int totalA = blockDim.y * bk;
-        for (int idx = tid; idx < totalA; idx += tpb) {
-            const int r  = idx / bk;
-            const int t  = idx - r*bk;
-
-            const int tile_row_base = i0 + (int)blockIdx.y * (int)blockDim.y;
-            const int gi = tile_row_base + r;
-
-            unsigned long long v = 0ULL;
-            if ((gi >= i0) && (gi < i0 + bw) && gi < n) {
-                const int off = ((t0 + t) << 2);
-                const unsigned short* base = sketches + (size_t)gi*(size_t)k + (size_t)off;
-                v = pack_u16x4(base);
-            }
-            As[(size_t)r*(size_t)STRIDE16 + (size_t)t] = v;
-        }
-
-        const int totalB = blockDim.x * bk;
-        for (int idx = tid; idx < totalB; idx += tpb) {
-            const int c  = idx / bk;
-            const int t  = idx - c*bk;
-
-            const int tile_col_base = j0 + (int)blockIdx.x * (int)blockDim.x;
-            const int gj = tile_col_base + c;
-
-            unsigned long long v = 0ULL;
-            if ((gj >= j0) && (gj < j0 + bh) && gj < n) {
-                const int off = ((t0 + t) << 2);
-                const unsigned short* base = sketches + (size_t)gj*(size_t)k + (size_t)off;
-                v = pack_u16x4(base);
-            }
-            Bs[(size_t)c*(size_t)STRIDE16 + (size_t)t] = v;
-        }
-
-        __syncthreads();
-
-        if (ii < bw && jj < bh) {
-            if (!(only_upper && j <= i) && (i != j)) {
-                const size_t arow = (size_t)threadIdx.y * (size_t)STRIDE16;
-                const size_t brow = (size_t)threadIdx.x * (size_t)STRIDE16;
-
-                #pragma unroll
-                for (int t = 0; t < bk; ++t) {
-                    unsigned long long x = As[arow + (size_t)t] ^ Bs[brow + (size_t)t];
-                    diff += mismatch_u16x4_from_xor(x);
-                }
-            }
-        }
-
-        __syncthreads();
-    }
-
-    if (krem && ii < bw && jj < bh) {
-        if (!(only_upper && j <= i) && (i != j)) {
-            const int base = (k4 << 2);
-            const unsigned short* ai = sketches + (size_t)i*(size_t)k + (size_t)base;
-            const unsigned short* bj = sketches + (size_t)j*(size_t)k + (size_t)base;
-            #pragma unroll
-            for (int t = 0; t < 3; ++t) {
-                if (t < krem) diff += (ai[t] != bj[t]);
-            }
-        }
-    }
-
-    if (ii < bw && jj < bh) {
-        if (!(only_upper && j <= i)) {
-            out[(size_t)ii * (size_t)bh + (size_t)jj] =
-                (i == j) ? 0.0f : ((float)diff / (float)k);
-        }
-    }
-}
-
-// u32 packed
-__device__ __forceinline__ unsigned long long pack_u32x2(const unsigned int* p) {
-    return  (unsigned long long)p[0]
-         | ((unsigned long long)p[1] << 32);
-}
-
-__device__ __forceinline__ unsigned mismatch_u32x2_from_xor(unsigned long long x) {
-    unsigned mism = 0u;
-    mism += ((unsigned int)(x & 0xffffffffULL)) != 0u;
-    mism += ((unsigned int)(x >> 32)) != 0u;
-    return mism;
-}
-
-#ifndef BK32
-#define BK32 64  // number of packed u64 words per slab (each word = 2 x u32)
-#endif
-
-#ifndef STRIDE32
-#define STRIDE32 (BK32 + 1)
-#endif
-
-extern "C" __global__
-void hamming_tile_u32_packed(
-    const unsigned int* __restrict__ sketches, // [n*k] u32, row-major
-    int n, int k,                              // k in u32 elements
-    int i0, int j0,
-    int bw, int bh,
-    float* __restrict__ out, // [bw*bh], row-major, ldo = bh
-    int only_upper
-){
-    const int jj = blockIdx.x * blockDim.x + threadIdx.x;
-    const int ii = blockIdx.y * blockDim.y + threadIdx.y;
-
-    const int i = i0 + ii;
-    const int j = j0 + jj;
-
-    const int k2   = (k >> 1); // k/2 packed words
-    const int krem = (k & 1);  // remainder 0..1
-
-    extern __shared__ __align__(16) unsigned char smem_raw[];
-    unsigned long long* As = reinterpret_cast<unsigned long long*>(smem_raw);
-    unsigned long long* Bs = As + (size_t)blockDim.y * (size_t)STRIDE32;
-
-    unsigned int diff = 0u;
-
-    const int tpb = blockDim.x * blockDim.y;
-    const int tid = threadIdx.y * blockDim.x + threadIdx.x;
-
-    for (int t0 = 0; t0 < k2; t0 += BK32) {
-        const int bk = min(BK32, k2 - t0);
-
-        const int totalA = blockDim.y * bk;
-        for (int idx = tid; idx < totalA; idx += tpb) {
-            const int r = idx / bk;
-            const int t = idx - r * bk;
-
-            const int tile_row_base = i0 + (int)blockIdx.y * (int)blockDim.y;
-            const int gi = tile_row_base + r;
-
-            unsigned long long v = 0ULL;
-            if ((gi >= i0) && (gi < i0 + bw) && gi < n) {
-                const int off = ((t0 + t) << 1); // *2 u32
-                const unsigned int* base = sketches + (size_t)gi * (size_t)k + (size_t)off;
-                v = pack_u32x2(base);
-            }
-            As[(size_t)r * (size_t)STRIDE32 + (size_t)t] = v;
-        }
-
-        const int totalB = blockDim.x * bk;
-        for (int idx = tid; idx < totalB; idx += tpb) {
-            const int c = idx / bk;
-            const int t = idx - c * bk;
-
-            const int tile_col_base = j0 + (int)blockIdx.x * (int)blockDim.x;
-            const int gj = tile_col_base + c;
-
-            unsigned long long v = 0ULL;
-            if ((gj >= j0) && (gj < j0 + bh) && gj < n) {
-                const int off = ((t0 + t) << 1); // *2 u32
-                const unsigned int* base = sketches + (size_t)gj * (size_t)k + (size_t)off;
-                v = pack_u32x2(base);
-            }
-            Bs[(size_t)c * (size_t)STRIDE32 + (size_t)t] = v;
-        }
-
-        __syncthreads();
-
-        if (ii < bw && jj < bh) {
-            if (!(only_upper && j <= i) && (i != j)) {
-                const size_t arow = (size_t)threadIdx.y * (size_t)STRIDE32;
-                const size_t brow = (size_t)threadIdx.x * (size_t)STRIDE32;
-
-                #pragma unroll
-                for (int t = 0; t < bk; ++t) {
-                    unsigned long long x = As[arow + (size_t)t] ^ Bs[brow + (size_t)t];
-                    diff += mismatch_u32x2_from_xor(x);
-                }
-            }
-        }
-
-        __syncthreads();
-    }
-
-    if (krem && ii < bw && jj < bh) {
-        if (!(only_upper && j <= i) && (i != j)) {
-            const int base = (k2 << 1); // 2*k2
-            const unsigned int* ai = sketches + (size_t)i * (size_t)k + (size_t)base;
-            const unsigned int* bj = sketches + (size_t)j * (size_t)k + (size_t)base;
-            diff += (ai[0] != bj[0]);
-        }
-    }
-
-    if (ii < bw && jj < bh) {
-        if (!(only_upper && j <= i)) {
-            out[(size_t)ii * (size_t)bh + (size_t)jj] =
-                (i == j) ? 0.0f : ((float)diff / (float)k);
-        }
-    }
-}
-"#;
-
-/// How many CUDA devices are visible.
+/// How many GPU devices are visible.
 pub fn device_count() -> Result<usize> {
-    Ok(CudaContext::device_count()? as usize)
+    Ok(GpuContext::device_count()? as usize)
 }
 
-#[inline]
-fn mib(x: usize) -> f64 {
-    (x as f64) / (1024.0 * 1024.0)
-}
-#[inline]
-fn gib(x: usize) -> f64 {
-    (x as f64) / (1024.0 * 1024.0 * 1024.0)
-}
-
-fn shared_mem_bytes_for<T: SketchElem>(blk_x: usize, blk_y: usize) -> u32 {
-    match T::DTYPE {
-        // packed kernels use u64 shared memory
-        SketchDType::U16 | SketchDType::U32 => {
-            let stride_words = 64usize + 1;
-            ((stride_words * (blk_y + blk_x)) * 8usize) as u32
-        }
-        // generic u64 kernel uses ELEM_T in shared memory
-        SketchDType::U64 => {
-            let stride = 64usize + 1;
-            ((stride * (blk_y + blk_x)) * std::mem::size_of::<T>()) as u32
-        }
-    }
+/// A register tile changes the number of outputs per workgroup independently
+/// of its thread count. Keep kernel selection, LDS and grid geometry together.
+#[derive(Clone, Copy)]
+struct HammingPlan {
+    name: &'static str,
+    threads: (usize, usize),
+    outputs: (usize, usize),
+    shared_bytes: u32,
 }
 
-/// Single-GPU, produces full n×n matrix in host CPU memory.
-/// Distances are stored as `f32` in `out_upper_tri`.
-fn pairwise_hamming_single_gpu<T: SketchElem>(
-    sketches_flat: &[T],
-    n: usize,
-    k: usize,
-    out_upper_tri: &mut [f32],
-    mut block_rows: usize,
-    weighted_normalized: bool,
-) -> Result<()> {
-    if sketches_flat.len() != n * k {
-        bail!(
-            "sketches_flat length mismatch: got {}, expected {}",
-            sketches_flat.len(),
-            n * k
-        );
-    }
-    if out_upper_tri.len() != n * n {
-        bail!(
-            "out_upper_tri length mismatch: got {}, expected {}",
-            out_upper_tri.len(),
-            n * n
-        );
-    }
-
-    // Optional safety cap so a too-large block_rows doesn’t explode memory on a “tight” node
-    let cap = 4096usize.min(n);
-    if block_rows > cap {
-        warn!(
-            "single-GPU: capping block_rows from {} → {} for stability",
-            block_rows, cap
-        );
-        block_rows = cap;
-    }
-
-    info!(
-        "single-GPU: n={} k={} block_rows={} sketches={:.2} GiB host_out={:.2} GiB dtype={:?}",
-        n,
-        k,
-        block_rows,
-        gib(n * k * std::mem::size_of::<T>()),
-        gib(n * n * 4),
-        T::DTYPE
-    );
-
-    let ctx = CudaContext::new(0)?;
-    let stream = ctx.default_stream();
-
-    // Compile PTX once
-    let ptx = compile_ptx(&kernel_src_for(T::DTYPE))?;
-    let module = ctx.load_module(ptx)?;
-    let func_name = kernel_name_for(T::DTYPE);
-    let func = module
-        .load_function(func_name)
-        .with_context(|| format!("load function '{func_name}'"))?;
-
-    // Upload sketches
-    let d_sketches: CudaSlice<T> = stream.clone_htod(sketches_flat)?;
-    info!(
-        "single-GPU: uploaded sketches: {:.2} MiB",
-        mib(n * k * std::mem::size_of::<T>())
-    );
-
-    // Reusable scratch (block_rows × block_rows) for distances (f32)
-    let max_t = block_rows.min(n);
-    let scratch_elems = max_t * max_t;
-    let mut d_tile: CudaSlice<f32> = stream
-        .alloc_zeros(scratch_elems)
-        .with_context(|| format!("alloc d_tile: {:.2} MiB", mib(scratch_elems * 4)))?;
-    let mut h_tile = vec![0.0f32; scratch_elems];
-    info!(
-        "single-GPU: scratch allocated: elems={} ({:.2} MiB)",
-        scratch_elems,
-        mib(scratch_elems * 4)
-    );
-
-    // Launch cfg & consts
-    let n_i32 = n as i32;
-    let k_i32 = k as i32;
-    let only_upper_i32 = 1i32;
-
-    let nb = (n + block_rows - 1) / block_rows;
-    for bi in 0..nb {
-        let i0 = bi * block_rows;
-        let i1 = (i0 + block_rows).min(n);
-        let bw = i1 - i0;
-
-        for bj in bi..nb {
-            let j0 = bj * block_rows;
-            let j1 = (j0 + block_rows).min(n);
-            let bh = j1 - j0;
-
-            let blk_x = 64usize; // threads along columns (j)
-            let blk_y = 8usize; // threads along rows (i)
-
-            let smem_bytes = shared_mem_bytes_for::<T>(blk_x, blk_y);
-
-            let cfg = LaunchConfig {
-                grid_dim: (
-                    ((bh + blk_x - 1) / blk_x) as u32,
-                    ((bw + blk_y - 1) / blk_y) as u32,
-                    1,
-                ),
-                block_dim: (blk_x as u32, blk_y as u32, 1),
-                shared_mem_bytes: smem_bytes,
+impl HammingPlan {
+    fn select(dtype: SketchDType, k: usize) -> Result<Self> {
+        #[cfg(feature = "rocm")]
+        let x = {
+            let auto = match std::env::var_os("DARTUNIFRAC_ROCM_KERNEL").as_deref() {
+                None => true,
+                Some(v) if v == "auto" => true,
+                Some(v) if v == "legacy" => false,
+                _ => bail!("DARTUNIFRAC_ROCM_KERNEL must be auto or legacy"),
             };
-
-            let i0_i32 = i0 as i32;
-            let j0_i32 = j0 as i32;
-            let bw_i32 = bw as i32;
-            let bh_i32 = bh as i32;
-
-            debug!(
-                "single-GPU: tile bi={} bj={} i0={} j0={} bw={} bh={} (tile {:.2} MiB) smem={} bytes",
-                bi,
-                bj,
-                i0,
-                j0,
-                bw,
-                bh,
-                mib(bw * bh * 4),
-                smem_bytes
-            );
-
-            let mut launch = stream.launch_builder(&func);
-            launch.arg(&d_sketches);
-            launch.arg(&n_i32);
-            launch.arg(&k_i32);
-            launch.arg(&i0_i32);
-            launch.arg(&j0_i32);
-            launch.arg(&bw_i32);
-            launch.arg(&bh_i32);
-            launch.arg(&mut d_tile);
-            launch.arg(&only_upper_i32);
-
-            unsafe { launch.launch(cfg) }?;
-            // stream-ordered D2H is sufficient
-
-            stream.memcpy_dtoh(&d_tile, &mut h_tile)?;
-
-            // Scatter into final matrix (upper + mirror lower)
-            let base_ptr = out_upper_tri.as_mut_ptr();
-            unsafe {
-                for ii in 0..bw {
-                    let i = i0 + ii;
-                    for jj in 0..bh {
-                        let j = j0 + jj;
-                        if j <= i {
-                            continue;
-                        }
-                        let mut d = h_tile[ii * bh + jj];
-                        if weighted_normalized {
-                            d = if d < 2.0f32 { d / (2.0f32 - d) } else { 1.0f32 };
-                        }
-                        *base_ptr.add(i * n + j) = d;
-                        *base_ptr.add(j * n + i) = d;
-                    }
-                }
+            if auto && matches!(dtype, SketchDType::U16) && k == 2048 {
+                return Ok(Self {
+                    name: "hamming_tile_u16_4x4_2048",
+                    threads: (16, 16),
+                    outputs: (64, 64),
+                    // Two panels of 64 sketches, 16 u64 words + one pad.
+                    shared_bytes: 2 * 64 * 17 * 8,
+                });
             }
+            match std::env::var_os("DARTUNIFRAC_ROCM_BLOCK_X").as_deref() {
+                None if matches!(dtype, SketchDType::U16) => 32,
+                None => 64,
+                Some(v) if v == "32" => 32,
+                Some(v) if v == "64" => 64,
+                _ => bail!("DARTUNIFRAC_ROCM_BLOCK_X must be 32 or 64"),
+            }
+        };
+        #[cfg(feature = "cuda")]
+        let x = {
+            let _ = k;
+            64
+        };
+        Ok(Self {
+            name: kernel_name_for(dtype),
+            threads: (x, 8),
+            outputs: (x, 8),
+            shared_bytes: ((x + 8) * 65 * 8) as u32,
+        })
+    }
+
+    fn config(self, rows: usize, cols: usize) -> LaunchConfig {
+        LaunchConfig {
+            grid_dim: (
+                cols.div_ceil(self.outputs.0) as u32,
+                rows.div_ceil(self.outputs.1) as u32,
+                1,
+            ),
+            block_dim: (self.threads.0 as u32, self.threads.1 as u32, 1),
+            shared_mem_bytes: self.shared_bytes,
         }
     }
+}
 
-    // Ensure diagonal is 0 regardless of how caller allocated `out_upper_tri`
-    for i in 0..n {
-        out_upper_tri[i * n + i] = 0.0;
+// Each launch packs its output with no gap between rows. Copy just that
+// prefix, even when the reusable scratch buffer is sized for a much bigger tile.
+#[cfg(feature = "rocm")]
+fn download_tile(
+    stream: &GpuContext,
+    device: &DeviceSlice<f32>,
+    host: &mut [f32],
+    len: usize,
+) -> Result<()> {
+    if len == host.len() {
+        stream.memcpy_dtoh(device, host)
+    } else {
+        stream.memcpy_prefix_dtoh(device, &mut host[..len])
     }
+}
+
+#[cfg(feature = "cuda")]
+fn download_tile(
+    stream: &Arc<cudarc::driver::CudaStream>,
+    device: &DeviceSlice<f32>,
+    host: &mut [f32],
+    len: usize,
+) -> Result<()> {
+    stream.memcpy_dtoh(&device.slice(..len), &mut host[..len])?;
+    stream.synchronize()?;
     Ok(())
 }
 
-/// Multi-GPU in-memory, n*n matrix in host CPU memory (`f32` distances).
+/// A GPU job owns the row segments for its upper tile and its transpose.
+/// On the diagonal both halves live in `upper`. All splits are safe Rust,
+/// so neither GPU workers nor Rayon tasks can alias another worker's writes.
+struct MatrixTile<'a> {
+    i0: usize,
+    j0: usize,
+    upper: Vec<&'a mut [f32]>,
+    lower: Vec<&'a mut [f32]>,
+}
+
+fn matrix_tiles(out: &mut [f32], n: usize, side: usize) -> Vec<MatrixTile<'_>> {
+    let nb = n.div_ceil(side);
+    let mut cells: Vec<Vec<&mut [f32]>> = (0..nb * nb)
+        .map(|idx| Vec::with_capacity(side.min(n - (idx / nb) * side)))
+        .collect();
+    for (i, row) in out.chunks_exact_mut(n).enumerate() {
+        let base = (i / side) * nb;
+        for (bj, part) in row.chunks_mut(side).enumerate() {
+            cells[base + bj].push(part);
+        }
+    }
+    let mut jobs = Vec::with_capacity(nb * (nb + 1) / 2);
+    for bi in 0..nb {
+        for bj in bi..nb {
+            jobs.push(MatrixTile {
+                i0: bi * side,
+                j0: bj * side,
+                upper: std::mem::take(&mut cells[bi * nb + bj]),
+                lower: if bi == bj {
+                    Vec::new()
+                } else {
+                    std::mem::take(&mut cells[bj * nb + bi])
+                },
+            });
+        }
+    }
+    // Pop large rectangles first, leaving short edge tiles to balance the tail.
+    jobs.sort_unstable_by_key(|job| {
+        let rows = job.upper.len();
+        let cols = job.upper[0].len();
+        if job.i0 == job.j0 {
+            rows * (rows - 1) / 2
+        } else {
+            rows * cols
+        }
+    });
+    jobs
+}
+
+#[inline]
+fn normalize(d: f32) -> f32 {
+    if d < 2.0 { d / (2.0 - d) } else { 1.0 }
+}
+
+impl MatrixTile<'_> {
+    fn store(&mut self, data: &mut [f32], weighted: bool) {
+        let rows = self.upper.len();
+        let cols = self.upper[0].len();
+        let diagonal = self.i0 == self.j0;
+        assert_eq!(data.len(), rows * cols);
+
+        // Only the strict upper half is defined on diagonal launches. Keep
+        // normalized values in the scratch tile to reuse in the transpose.
+        self.upper
+            .par_iter_mut()
+            .zip(data.par_chunks_exact_mut(cols))
+            .enumerate()
+            .for_each(|(i, (dst, src))| {
+                let start = if diagonal {
+                    dst[i] = 0.0;
+                    i + 1
+                } else {
+                    0
+                };
+                if weighted {
+                    for value in &mut src[start..] {
+                        *value = normalize(*value);
+                    }
+                }
+                dst[start..].copy_from_slice(&src[start..]);
+            });
+
+        // Each task owns 32 consecutive destination rows. Read short contiguous
+        // segments from the source and flush contiguous runs to the mirror.
+        const B: usize = 32;
+        let mirror = if diagonal {
+            &mut self.upper
+        } else {
+            &mut self.lower
+        };
+        mirror
+            .par_chunks_mut(B)
+            .enumerate()
+            .for_each(|(band, dst)| {
+                let j = band * B;
+                let width = dst.len();
+                let stop = if diagonal { j + width - 1 } else { rows };
+                let mut buf = [[0.0f32; B]; B];
+                for i in (0..stop).step_by(B) {
+                    let height = B.min(stop - i);
+                    for r in 0..height {
+                        let offset = (i + r) * cols + j;
+                        let start = if diagonal {
+                            (i + r + 1).saturating_sub(j)
+                        } else {
+                            0
+                        };
+                        for c in start..width {
+                            buf[c][r] = data[offset + c];
+                        }
+                    }
+                    for (c, row) in dst.iter_mut().enumerate() {
+                        let count = if diagonal {
+                            height.min(j + c - i)
+                        } else {
+                            height
+                        };
+                        row[i..i + count].copy_from_slice(&buf[c][..count]);
+                    }
+                }
+            });
+    }
+}
+
+/// Full in-memory matrix. Scoped workers borrow the sketches directly and
+/// reuse one device buffer and one host buffer each for all their tiles.
 fn pairwise_hamming_multi_gpu<T: SketchElem>(
     sketches_flat: &[T],
     n: usize,
     k: usize,
-    out_upper_tri: &mut [f32],
+    out: &mut [f32],
     block_rows: usize,
-    weighted_normalized: bool,
+    weighted: bool,
 ) -> Result<()> {
-    if sketches_flat.len() != n * k {
-        bail!(
-            "sketches_flat length mismatch: got {}, expected {}",
-            sketches_flat.len(),
-            n * k
-        );
+    if n == 0 || k == 0 || block_rows == 0 || n > i32::MAX as usize || k > i32::MAX as usize {
+        bail!("Invalid GPU dimensions n={n} k={k} block_rows={block_rows}");
     }
-    if out_upper_tri.len() != n * n {
-        bail!(
-            "out_upper_tri length mismatch: got {}, expected {}",
-            out_upper_tri.len(),
-            n * n
-        );
+    if n.checked_mul(k) != Some(sketches_flat.len()) || n.checked_mul(n) != Some(out.len()) {
+        bail!("GPU matrix or sketch buffer length mismatch (n={n}, k={k})");
     }
-
-    let ng = CudaContext::device_count()? as usize;
+    let ng = device_count()?;
     if ng == 0 {
-        bail!("No CUDA devices available");
+        bail!("No GPU devices available");
     }
-    if ng == 1 {
-        return pairwise_hamming_single_gpu::<T>(
-            sketches_flat,
-            n,
-            k,
-            out_upper_tri,
-            block_rows,
-            weighted_normalized,
-        );
-    }
+    let side = block_rows.min(n).min(if ng == 1 { 4096 } else { 8192 });
+    #[cfg(feature = "rocm")]
+    let side = if let Some(value) = std::env::var_os("DARTUNIFRAC_ROCM_TILE_ROWS") {
+        let requested = value
+            .to_str()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|v| (1..=8192).contains(v))
+            .context("DARTUNIFRAC_ROCM_TILE_ROWS must be between 1 and 8192")?;
+        requested.min(side)
+    } else {
+        side
+    };
 
-    // Build upper-triangular tiles
-    let nb = (n + block_rows - 1) / block_rows;
-    let mut tiles = Vec::<(usize, usize)>::new();
-    tiles.reserve(nb * nb / 2 + nb);
-    for bi in 0..nb {
-        for bj in bi..nb {
-            tiles.push((bi, bj));
-        }
-    }
-
-    // Compile PTX once, share across workers
-    let ptx = Arc::new(compile_ptx(&kernel_src_for(T::DTYPE))?);
-
-    let tiles = Arc::new(tiles);
-    let next = Arc::new(AtomicUsize::new(0));
-    let sk_arc: Arc<Vec<T>> = Arc::new(sketches_flat.to_vec());
-
-    // Raw pointer to output (writes are non-overlapping per tile)
-    let out_addr: usize = out_upper_tri.as_mut_ptr() as usize;
-
-    let n_arc = n;
-    let k_arc = k;
-    let br_arc = block_rows;
-    let weighted = weighted_normalized;
-
-    std::thread::scope(|scope| {
-        for dev_id in 0..ng {
-            let tiles = Arc::clone(&tiles);
-            let next = Arc::clone(&next);
-            let sk = Arc::clone(&sk_arc);
-            let ptx = Arc::clone(&ptx);
-
-            scope.spawn(move || {
+    let plan = HammingPlan::select(T::DTYPE, k)?;
+    let image = kernel_image(T::DTYPE)?;
+    let jobs = matrix_tiles(out, n, side);
+    let workers = ng.min(jobs.len());
+    info!(
+        "GPU matrix n={n} k={k} kernel={} tile_rows={side} tiles={} workers={workers}",
+        plan.name,
+        jobs.len()
+    );
+    let queue = std::sync::Mutex::new(jobs);
+    std::thread::scope(|scope| -> Result<()> {
+        let mut handles = Vec::new();
+        for dev_id in 0..workers {
+            let image = Clone::clone(&image);
+            let queue = &queue;
+            handles.push(scope.spawn(move || {
                 let inner = || -> Result<()> {
-                    let ctx = CudaContext::new(dev_id)?;
+                    let start = Instant::now();
+                    let ctx = GpuContext::new(dev_id)?;
                     let stream = ctx.default_stream();
-
-                    let module = ctx.load_module((*ptx).clone())?;
-                    let func_name = kernel_name_for(T::DTYPE);
-                    let func = module.load_function(func_name)?;
-
-                    // HtoD
-                    let d_sketches: CudaSlice<T> = stream.clone_htod(&sk[..])?;
-
-                    let max_t = br_arc.min(n_arc);
-                    let mut d_tile: CudaSlice<f32> = stream.alloc_zeros(max_t * max_t)?;
-                    let mut h_tile = vec![0.0f32; max_t * max_t];
-
-                    let n_i32 = n_arc as i32;
-                    let k_i32 = k_arc as i32;
-                    let only_upper_i32 = 1i32;
-
+                    let module = ctx.load_module(image)?;
+                    let func = module.load_function(plan.name)?;
+                    let d_sketches = stream.clone_htod(sketches_flat)?;
+                    let mut d_tile: DeviceSlice<f32> = stream.alloc_zeros(side * side)?;
+                    let mut h_tile = vec![0.0f32; side * side];
+                    let setup = start.elapsed();
+                    let mut launched = Duration::ZERO;
+                    let mut downloaded = Duration::ZERO;
+                    let mut assembled = Duration::ZERO;
+                    let mut tiles = 0;
+                    let n_i32 = n as i32;
+                    let k_i32 = k as i32;
+                    let only_upper = 1i32;
                     loop {
-                        let tix = next.fetch_add(1, Ordering::Relaxed);
-                        if tix >= tiles.len() {
-                            break;
-                        }
-                        let (bi, bj) = tiles[tix];
+                        // Drop the queue lock before launching or waiting on Rayon.
+                        let job = queue.lock().unwrap().pop();
+                        let Some(mut job) = job else { break };
+                        let bw = job.upper.len();
+                        let bh = job.upper[0].len();
+                        let i0 = job.i0 as i32;
+                        let j0 = job.j0 as i32;
+                        let rows = bw as i32;
+                        let cols = bh as i32;
 
-                        let i0 = bi * br_arc;
-                        let i1 = (i0 + br_arc).min(n_arc);
-                        let bw = i1 - i0;
-
-                        let j0 = bj * br_arc;
-                        let j1 = (j0 + br_arc).min(n_arc);
-                        let bh = j1 - j0;
-
-                        let blk_x = 64usize;
-                        let blk_y = 8usize;
-                        let smem_bytes = shared_mem_bytes_for::<T>(blk_x, blk_y);
-
-                        let cfg = LaunchConfig {
-                            grid_dim: (
-                                ((bh + blk_x - 1) / blk_x) as u32,
-                                ((bw + blk_y - 1) / blk_y) as u32,
-                                1,
-                            ),
-                            block_dim: (blk_x as u32, blk_y as u32, 1),
-                            shared_mem_bytes: smem_bytes,
-                        };
-
-                        let i0_i32 = i0 as i32;
-                        let j0_i32 = j0 as i32;
-                        let bw_i32 = bw as i32;
-                        let bh_i32 = bh as i32;
-
+                        let t = Instant::now();
                         let mut launch = stream.launch_builder(&func);
                         launch.arg(&d_sketches);
                         launch.arg(&n_i32);
                         launch.arg(&k_i32);
-                        launch.arg(&i0_i32);
-                        launch.arg(&j0_i32);
-                        launch.arg(&bw_i32);
-                        launch.arg(&bh_i32);
+                        launch.arg(&i0);
+                        launch.arg(&j0);
+                        launch.arg(&rows);
+                        launch.arg(&cols);
                         launch.arg(&mut d_tile);
-                        launch.arg(&only_upper_i32);
+                        launch.arg(&only_upper);
+                        // SAFETY: all kernel variants have the same argument ABI.
+                        // Each job fits in both buffers and is inside the n-by-n matrix.
+                        unsafe { launch.launch(plan.config(bw, bh)) }?;
+                        launched += t.elapsed();
 
-                        unsafe { launch.launch(cfg) }?;
-                        stream.memcpy_dtoh(&d_tile, &mut h_tile)?;
+                        let t = Instant::now();
+                        download_tile(&stream, &d_tile, &mut h_tile, bw * bh)?;
+                        downloaded += t.elapsed();
 
-                        // host write-back (upper + mirror lower)
-                        let base_ptr = out_addr as *mut f32;
-                        unsafe {
-                            for ii in 0..bw {
-                                let i = i0 + ii;
-                                for jj in 0..bh {
-                                    let j = j0 + jj;
-                                    if j <= i {
-                                        continue;
-                                    }
-                                    let mut d = h_tile[ii * bh + jj];
-                                    if weighted {
-                                        d = if d < 2.0f32 { d / (2.0f32 - d) } else { 1.0f32 };
-                                    }
-                                    *base_ptr.add(i * n_arc + j) = d;
-                                    *base_ptr.add(j * n_arc + i) = d;
-                                }
-                            }
-                        }
+                        let t = Instant::now();
+                        job.store(&mut h_tile[..bw * bh], weighted);
+                        assembled += t.elapsed();
+                        tiles += 1;
                     }
-
+                    info!("GPU worker {dev_id} tiles={tiles} setup={} ms launch={} ms download={} ms assembly={} ms",
+                        setup.as_millis(), launched.as_millis(), downloaded.as_millis(), assembled.as_millis());
                     Ok(())
                 };
-
-                if let Err(e) = inner() {
-                    panic!("GPU worker {} failed: {e:?}", dev_id);
-                }
-            });
+                inner().with_context(|| format!("GPU worker on device {dev_id} failed"))
+            }));
         }
-    });
-
-    // Ensure diagonal is 0 regardless of how caller allocated `out_upper_tri`
-    for i in 0..n {
-        out_upper_tri[i * n + i] = 0.0;
-    }
-
-    Ok(())
+        for handle in handles {
+            handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("GPU worker panicked"))??;
+        }
+        Ok(())
+    })
 }
 
 fn write_matrix_streaming_gpu_single<T: SketchElem>(
@@ -801,17 +432,17 @@ fn write_matrix_streaming_gpu_single<T: SketchElem>(
     tile_rows: usize,
     gpu_id: usize,
 ) -> Result<()> {
-    let ctx = CudaContext::new(gpu_id)?;
+    let ctx = GpuContext::new(gpu_id)?;
     let stream = ctx.default_stream();
 
-    // Compile PTX once
-    let ptx = compile_ptx(&kernel_src_for(T::DTYPE))?;
-    let module = ctx.load_module(ptx)?;
-    let func_name = kernel_name_for(T::DTYPE);
+    let plan = HammingPlan::select(T::DTYPE, k)?;
+    let image = kernel_image(T::DTYPE)?;
+    let module = ctx.load_module(image)?;
+    let func_name = plan.name;
     let func = module.load_function(func_name)?;
 
     // Upload sketches once
-    let d_sketches: CudaSlice<T> = stream.clone_htod(sketches_flat)?;
+    let d_sketches: DeviceSlice<T> = stream.clone_htod(sketches_flat)?;
 
     // Writer (optional zstd)
     let mut writer: Box<dyn std::io::Write> = if compress {
@@ -821,7 +452,10 @@ fn write_matrix_streaming_gpu_single<T: SketchElem>(
         if zstd_threads > 1 {
             enc.multithread(zstd_threads)?;
         }
-        Box::new(std::io::BufWriter::with_capacity(16 << 20, enc.auto_finish()))
+        Box::new(std::io::BufWriter::with_capacity(
+            16 << 20,
+            enc.auto_finish(),
+        ))
     } else {
         Box::new(std::io::BufWriter::with_capacity(
             16 << 20,
@@ -847,7 +481,7 @@ fn write_matrix_streaming_gpu_single<T: SketchElem>(
     }
     let bh_max = tile_cols.min(n);
 
-    let mut d_tile: CudaSlice<f32> = stream.alloc_zeros(tile_rows * bh_max)?;
+    let mut d_tile: DeviceSlice<f32> = stream.alloc_zeros(tile_rows * bh_max)?;
     let mut h_tile = vec![0.0f32; tile_rows * bh_max];
 
     info!(
@@ -887,19 +521,7 @@ fn write_matrix_streaming_gpu_single<T: SketchElem>(
         while j0 < n {
             let bh = (n - j0).min(tile_cols);
 
-            let blk_x = 64usize;
-            let blk_y = 8usize;
-            let smem_bytes = shared_mem_bytes_for::<T>(blk_x, blk_y);
-
-            let cfg = LaunchConfig {
-                grid_dim: (
-                    ((bh + blk_x - 1) / blk_x) as u32,
-                    ((bw + blk_y - 1) / blk_y) as u32,
-                    1,
-                ),
-                block_dim: (blk_x as u32, blk_y as u32, 1),
-                shared_mem_bytes: smem_bytes,
-            };
+            let cfg = plan.config(bw, bh);
 
             let i0_i32 = i0 as i32;
             let j0_i32 = j0 as i32;
@@ -918,7 +540,7 @@ fn write_matrix_streaming_gpu_single<T: SketchElem>(
             launch.arg(&only_upper_i32);
 
             unsafe { launch.launch(cfg) }?;
-            stream.memcpy_dtoh(&d_tile, &mut h_tile)?;
+            download_tile(&stream, &d_tile, &mut h_tile, bw * bh)?;
 
             // reserve once per tile append to reduce realloc churn
             let reserve_hint = bh.saturating_mul(12);
@@ -932,10 +554,14 @@ fn write_matrix_streaming_gpu_single<T: SketchElem>(
 
                 for jj in 0..bh {
                     let gj = j0 + jj;
-                    let mut d = if gi == gj { 0.0f32 } else { h_tile[row_off + jj] };
+                    let mut d = if gi == gj {
+                        0.0f32
+                    } else {
+                        h_tile[row_off + jj]
+                    };
 
                     if weighted_normalized {
-                        d = if d < 2.0f32 { d / (2.0f32 - d) } else { 1.0f32 };
+                        d = normalize(d);
                     }
 
                     line.push('\t');
@@ -992,10 +618,10 @@ fn write_matrix_streaming_gpu_multi<T: SketchElem>(
     let ng = devices.len().max(1);
 
     let names_arc = Arc::new(names.to_vec());
-    let sketches_arc: Arc<Vec<T>> = Arc::new(sketches_flat.to_vec());
 
-    // Compile PTX once, shared across worker threads
-    let ptx = Arc::new(compile_ptx(&kernel_src_for(T::DTYPE))?);
+    // Prepare the device image once, shared across worker threads
+    let plan = HammingPlan::select(T::DTYPE, k)?;
+    let image = Arc::new(kernel_image(T::DTYPE)?);
 
     let (tx, rx) = mpsc::sync_channel::<(usize, String)>(ng * 2);
 
@@ -1009,7 +635,10 @@ fn write_matrix_streaming_gpu_multi<T: SketchElem>(
             if zstd_threads > 1 {
                 enc.multithread(zstd_threads)?;
             }
-            Box::new(std::io::BufWriter::with_capacity(16 << 20, enc.auto_finish()))
+            Box::new(std::io::BufWriter::with_capacity(
+                16 << 20,
+                enc.auto_finish(),
+            ))
         } else {
             Box::new(std::io::BufWriter::with_capacity(
                 16 << 20,
@@ -1029,7 +658,9 @@ fn write_matrix_streaming_gpu_multi<T: SketchElem>(
         let mut next = 0usize;
         let mut stash: BTreeMap<usize, String> = BTreeMap::new();
         while next < names_for_writer.len() {
-            let (i, line) = rx.recv().expect("worker channel closed unexpectedly");
+            let (i, line) = rx
+                .recv()
+                .context("GPU workers stopped before all rows were written")?;
             stash.insert(i, line);
             while let Some(line) = stash.remove(&next) {
                 writer.write_all(line.as_bytes())?;
@@ -1047,23 +678,23 @@ fn write_matrix_streaming_gpu_multi<T: SketchElem>(
         Ok(())
     });
 
-    std::thread::scope(|scope| {
+    let compute = std::thread::scope(|scope| -> Result<()> {
+        let mut workers = Vec::new();
         for (widx, &dev_id) in devices.iter().enumerate() {
             let tx = tx.clone();
             let names = Arc::clone(&names_arc);
-            let sketches = Arc::clone(&sketches_arc);
-            let ptx = Arc::clone(&ptx);
+            let image = Arc::clone(&image);
 
-            scope.spawn(move || {
+            workers.push(scope.spawn(move || {
                 let inner = || -> Result<()> {
-                    let ctx = CudaContext::new(dev_id)?;
+                    let ctx = GpuContext::new(dev_id)?;
                     let stream = ctx.default_stream();
 
-                    let module = ctx.load_module((*ptx).clone())?;
-                    let func_name = kernel_name_for(T::DTYPE);
+                    let module = ctx.load_module(Clone::clone(image.as_ref()))?;
+                    let func_name = plan.name;
                     let func = module.load_function(func_name)?;
 
-                    let d_sketches: CudaSlice<T> = stream.clone_htod(&sketches[..])?;
+                    let d_sketches: DeviceSlice<T> = stream.clone_htod(sketches_flat)?;
 
                     let n_i32 = n as i32;
                     let k_i32 = k as i32;
@@ -1075,7 +706,7 @@ fn write_matrix_streaming_gpu_multi<T: SketchElem>(
                     }
                     let bh_max = tile_cols.min(n);
 
-                    let mut d_tile: CudaSlice<f32> = stream.alloc_zeros(tile_rows * bh_max)?;
+                    let mut d_tile: DeviceSlice<f32> = stream.alloc_zeros(tile_rows * bh_max)?;
                     let mut h_tile = vec![0.0f32; tile_rows * bh_max];
 
                     let devs = devices.len().max(1);
@@ -1118,19 +749,7 @@ fn write_matrix_streaming_gpu_multi<T: SketchElem>(
                         while j0 < n {
                             let bh = (n - j0).min(tile_cols);
 
-                            let blk_x = 64usize;
-                            let blk_y = 8usize;
-                            let smem_bytes = shared_mem_bytes_for::<T>(blk_x, blk_y);
-
-                            let cfg = LaunchConfig {
-                                grid_dim: (
-                                    ((bh + blk_x - 1) / blk_x) as u32,
-                                    ((bw + blk_y - 1) / blk_y) as u32,
-                                    1,
-                                ),
-                                block_dim: (blk_x as u32, blk_y as u32, 1),
-                                shared_mem_bytes: smem_bytes,
-                            };
+                            let cfg = plan.config(bw, bh);
 
                             let i0_i32 = i0 as i32;
                             let j0_i32 = j0 as i32;
@@ -1149,7 +768,7 @@ fn write_matrix_streaming_gpu_multi<T: SketchElem>(
                             launch.arg(&only_upper_i32);
 
                             unsafe { launch.launch(cfg) }?;
-                            stream.memcpy_dtoh(&d_tile, &mut h_tile)?;
+                            download_tile(&stream, &d_tile, &mut h_tile, bw * bh)?;
 
                             let reserve_hint = bh.saturating_mul(12);
 
@@ -1166,7 +785,7 @@ fn write_matrix_streaming_gpu_multi<T: SketchElem>(
                                         if gi == gj { 0.0f32 } else { h_tile[row_off + jj] };
 
                                     if weighted_normalized {
-                                        d = if d < 2.0f32 { d / (2.0f32 - d) } else { 1.0f32 };
+                                        d = normalize(d);
                                     }
 
                                     line.push('\t');
@@ -1191,7 +810,7 @@ fn write_matrix_streaming_gpu_multi<T: SketchElem>(
                             let i = i0 + ii;
                             let mut s = std::mem::take(&mut lines[ii]); // move String out
                             s.push('\n');
-                            tx.send((i, s)).expect("send row to writer");
+                            tx.send((i, s)).context("GPU streaming writer stopped")?;
                         }
                         let send_ms = send_start.elapsed().as_millis();
                         info!(
@@ -1208,18 +827,24 @@ fn write_matrix_streaming_gpu_multi<T: SketchElem>(
                     Ok(())
                 };
 
-                if let Err(e) = inner() {
-                    panic!("multi-GPU streaming worker on device {dev_id} failed: {e:?}");
-                }
-            });
+                inner().with_context(|| format!("GPU worker on device {dev_id} failed"))
+            }));
         }
+        for worker in workers {
+            worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("GPU worker panicked"))??;
+        }
+        Ok(())
     });
 
+    // Close the channel and reap the writer even if HIP rejected a launch.
     drop(tx);
-    writer_handle
+    let written = writer_handle
         .join()
-        .map_err(|_| anyhow::anyhow!("writer thread panicked"))??;
-    Ok(())
+        .map_err(|_| anyhow::anyhow!("writer thread panicked"))?;
+    compute?;
+    written
 }
 
 /// GPU compute and streaming write:
@@ -1236,9 +861,21 @@ fn write_matrix_streaming_gpu_auto<T: SketchElem>(
     tile_cols: usize,
     tile_rows: usize,
 ) -> Result<()> {
-    let ng = device_count()?; // may be 0 if CUDA not present
+    if n == 0
+        || k == 0
+        || n > i32::MAX as usize
+        || k > i32::MAX as usize
+        || names.len() != n
+        || n.checked_mul(k) != Some(sketches_flat.len())
+    {
+        bail!("Invalid GPU streaming dimensions or sketch buffer (n={n}, k={k})");
+    }
+    if tile_cols == 0 || tile_rows == 0 {
+        bail!("GPU streaming tile dimensions must be positive");
+    }
+    let ng = device_count()?;
     if ng == 0 {
-        bail!("CUDA streaming requested but no CUDA devices are available");
+        bail!("GPU streaming requested but no GPU devices are available");
     } else if ng == 1 {
         write_matrix_streaming_gpu_single(
             names,
@@ -1268,7 +905,6 @@ fn write_matrix_streaming_gpu_auto<T: SketchElem>(
         )
     }
 }
-
 
 pub fn pairwise_hamming_multi_gpu_u16(
     sketches: &[u16],
@@ -1349,4 +985,56 @@ pub fn write_matrix_streaming_gpu_auto_u64(
     write_matrix_streaming_gpu_auto::<u64>(
         names, sketches, n, k, path, compress, weighted, tile_cols, tile_rows,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assemble_partial_and_diagonal_tiles() {
+        // The launch may leave the diagonal and lower half stale. NaNs in
+        // those slots catch accidental reads even when the buffer is reused.
+        let value = |i: usize, j: usize| ((i * 37 + j * 13) % 2049) as f32 / 2048.0;
+        for (n, side) in [
+            (1, 1),
+            (31, 16),
+            (32, 32),
+            (33, 32),
+            (64, 64),
+            (67, 65),
+            (129, 64),
+            (133, 65),
+            (257, 97),
+            (1025, 512),
+        ] {
+            for weighted in [false, true] {
+                let mut out = vec![f32::NAN; n * n];
+                let jobs = matrix_tiles(&mut out, n, side);
+                jobs.into_par_iter().for_each(|mut job| {
+                    let rows = job.upper.len();
+                    let cols = job.upper[0].len();
+                    let mut data = vec![f32::NAN; rows * cols];
+                    for i in 0..rows {
+                        for j in 0..cols {
+                            if job.i0 + i < job.j0 + j {
+                                data[i * cols + j] = value(job.i0 + i, job.j0 + j);
+                            }
+                        }
+                    }
+                    job.store(&mut data, weighted);
+                });
+                for (idx, &actual) in out.iter().enumerate() {
+                    let (i, j) = (idx / n, idx % n);
+                    let d = if i == j {
+                        0.0
+                    } else {
+                        value(i.min(j), i.max(j))
+                    };
+                    let expected = if weighted { d / (2.0 - d) } else { d };
+                    assert_eq!(actual.to_bits(), expected.to_bits(), "n={n} i={i} j={j}");
+                }
+            }
+        }
+    }
 }
