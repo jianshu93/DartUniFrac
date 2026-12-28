@@ -17,7 +17,7 @@ version.workspace = true
 edition.workspace = true
 description = "Ultra-fast approximate UniFrac via Weighted MinHash"
 license.workspace = true
-keywords = ["unifrac", "phylogenetic", "MinHash", "succint", "Jaccard"]
+keywords = ["unifrac", "phylogenetic", "MinHash", "succinct", "Jaccard"]
 
 [[bin]]
 
