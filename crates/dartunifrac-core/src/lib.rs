@@ -526,7 +526,11 @@ pub fn build_sketches(
 ) -> Result<SketchSet, CoreError> {
     validate(tree, table, params)?;
 
-    let what = if params.weighted { "weighted" } else { "presence" };
+    let what = if params.weighted {
+        "weighted"
+    } else {
+        "presence"
+    };
     info!("{log_label}building per-sample {what} sets …");
     let t0 = Instant::now();
     let wsets_by_vid = accumulate_weighted_sets(tree, table, params);

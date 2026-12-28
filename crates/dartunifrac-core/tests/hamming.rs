@@ -46,15 +46,26 @@ fn empty_sketches_give_nan_unweighted_and_one_weighted() {
     // what produces 1.0 for a real all-mismatch pair.
     let a: [u16; 4] = [1, 2, 3, 4];
     let b: [u16; 4] = [9, 9, 9, 9];
-    assert_eq!(unifrac_from_sketches(&a, &b, true).to_bits(), 1.0f32.to_bits());
+    assert_eq!(
+        unifrac_from_sketches(&a, &b, true).to_bits(),
+        1.0f32.to_bits()
+    );
 }
 
 /// A sample against itself has no unique branch mass, so UniFrac is 0 in both modes.
 #[test]
 fn identical_sketches_are_zero_in_both_modes() {
-    let a: Vec<u32> = (0..2048u32).map(|i| i.wrapping_mul(2_654_435_761)).collect();
-    assert_eq!(unifrac_from_sketches(&a, &a, false).to_bits(), 0.0f32.to_bits());
-    assert_eq!(unifrac_from_sketches(&a, &a, true).to_bits(), 0.0f32.to_bits());
+    let a: Vec<u32> = (0..2048u32)
+        .map(|i| i.wrapping_mul(2_654_435_761))
+        .collect();
+    assert_eq!(
+        unifrac_from_sketches(&a, &a, false).to_bits(),
+        0.0f32.to_bits()
+    );
+    assert_eq!(
+        unifrac_from_sketches(&a, &a, true).to_bits(),
+        0.0f32.to_bits()
+    );
 }
 
 /// The weighted transform is `d_J / (2 - d_J)`, which is what turns a Jaccard
@@ -67,9 +78,15 @@ fn the_weighted_transform_maps_jaccard_distance_to_normalized_unifrac() {
     let k = 2048;
     let a: Vec<u16> = (0..k).map(|i| i as u16).collect();
     // Exactly half the positions differ.
-    let b: Vec<u16> = (0..k).map(|i| if i % 2 == 0 { i as u16 } else { 0xFFFF }).collect();
+    let b: Vec<u16> = (0..k)
+        .map(|i| if i % 2 == 0 { i as u16 } else { 0xFFFF })
+        .collect();
     let d = unifrac_from_sketches(&a, &b, false);
-    assert_eq!(d.to_bits(), 0.5f32.to_bits(), "half the slots differ, so d_J = 0.5");
+    assert_eq!(
+        d.to_bits(),
+        0.5f32.to_bits(),
+        "half the slots differ, so d_J = 0.5"
+    );
     assert_eq!(
         unifrac_from_sketches(&a, &b, true).to_bits(),
         (0.5f32 / 1.5f32).to_bits(),
@@ -84,7 +101,9 @@ fn the_weighted_transform_maps_jaccard_distance_to_normalized_unifrac() {
 /// of the lane count. Drop the residual loop and these lengths report 0.
 #[test]
 fn a_mismatch_in_the_residual_tail_is_counted() {
-    for len in [1usize, 7, 15, 16, 17, 31, 32, 33, 47, 63, 65, 100, 255, 2047, 2049] {
+    for len in [
+        1usize, 7, 15, 16, 17, 31, 32, 33, 47, 63, 65, 100, 255, 2047, 2049,
+    ] {
         let a: Vec<u16> = (0..len).map(|i| i as u16).collect();
         let mut b = a.clone();
         b[len - 1] ^= 1;
@@ -144,6 +163,12 @@ fn the_three_sketch_widths_agree_on_the_same_logical_input() {
     let a64: Vec<u64> = a16.iter().map(|&x| x as u64).collect();
     let b64: Vec<u64> = b16.iter().map(|&x| x as u64).collect();
     let d16 = unifrac_from_sketches(&a16, &b16, true);
-    assert_eq!(d16.to_bits(), unifrac_from_sketches(&a32, &b32, true).to_bits());
-    assert_eq!(d16.to_bits(), unifrac_from_sketches(&a64, &b64, true).to_bits());
+    assert_eq!(
+        d16.to_bits(),
+        unifrac_from_sketches(&a32, &b32, true).to_bits()
+    );
+    assert_eq!(
+        d16.to_bits(),
+        unifrac_from_sketches(&a64, &b64, true).to_bits()
+    );
 }

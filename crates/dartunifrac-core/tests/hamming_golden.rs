@@ -42,7 +42,13 @@ fn pair<T, F: Fn(u64) -> T>(len: usize, seed: u64, p_permille: u64, conv: F) -> 
     let a: Vec<u64> = (0..len).map(|_| next() % 251).collect();
     let b: Vec<u64> = a
         .iter()
-        .map(|&x| if next() % 1000 < p_permille { next() % 251 } else { x })
+        .map(|&x| {
+            if next() % 1000 < p_permille {
+                next() % 251
+            } else {
+                x
+            }
+        })
         .collect();
     (
         a.into_iter().map(&conv).collect(),
