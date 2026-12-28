@@ -17,7 +17,7 @@ This crate provides an efficient implementation of the newly invented ***DartUni
 
 This animate describes how it worked:
 <p align="center"> 
-  <img src="DartUniFrac.gif" width="800" alt="DartUniFrac demonstration">
+  <img src="DartUniFrac.webp" width="800" alt="DartUniFrac demonstration">
 </p>
 
 
