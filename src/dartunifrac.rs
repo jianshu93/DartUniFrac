@@ -44,6 +44,7 @@ use succparen::{
 use fpcoa::{FpcoaOptions, pcoa_randomized_inplace_f32};
 use ndarray::{Array1, Array2};
 
+mod gpu;
 #[cfg(feature = "rocm")]
 mod rocm;
 
@@ -2403,7 +2404,7 @@ fn main() -> Result<()> {
         .arg(
             Arg::new("streaming")
                 .long("streaming")
-                .help("Streaming the distance matrix while computing (zstd-compressed)")
+                .help("Stream the distance matrix on the CPU with zstd compression")
                 .action(clap::ArgAction::SetTrue),
         )
         .arg(
@@ -2418,7 +2419,7 @@ fn main() -> Result<()> {
             .arg(
                 Arg::new("gpu-streaming")
                     .long("gpu-streaming")
-                    .help("Streaming the distance matrix to disk block by block; available with cuda, rocm or metal")
+                    .help("Stream zstd-compressed output on the GPU, falling back to CPU streaming if unavailable")
                     .action(clap::ArgAction::SetTrue),
             )
             .arg(
@@ -2438,12 +2439,7 @@ fn main() -> Result<()> {
     }
 
     #[cfg(feature = "rocm")]
-    let cmd = cmd
-        .arg(Arg::new("cpu").long("cpu")
-            .help("Use the CPU for reference distances without querying HIP")
-            .conflicts_with("gpu-streaming")
-            .action(clap::ArgAction::SetTrue))
-        .mut_arg("gpu-streaming", |arg| arg.conflicts_with("streaming"));
+    let cmd = cmd.mut_arg("gpu-streaming", |arg| arg.conflicts_with("streaming"));
     let m = cmd.get_matches();
 
     let tree_file = m.get_one::<String>("tree").unwrap();
@@ -2459,12 +2455,6 @@ fn main() -> Result<()> {
     let compress = m.get_flag("compress");
     let pcoa = m.get_flag("pcoa");
     let stream = m.get_flag("streaming");
-    #[cfg(feature = "rocm")]
-    let amd_devices = if m.get_flag("cpu") || stream {
-        0 // --streaming explicitly selects the CPU writer.
-    } else {
-        rocm::require_devices()?
-    };
     let block = m.get_one::<usize>("block").copied();
     let succ = m.get_flag("succ");
     let bbits_in = *m.get_one::<u8>("bbits").unwrap();
@@ -2481,7 +2471,9 @@ fn main() -> Result<()> {
     info!("bbits = {}", bbits);
 
     #[cfg(any(feature = "cuda", feature = "rocm", all(feature = "metal", target_os = "macos")))]
-    let gpu_streaming = m.get_flag("gpu-streaming");
+    let gpu_streaming = !stream && m.get_flag("gpu-streaming");
+    #[cfg(not(any(feature = "cuda", feature = "rocm", all(feature = "metal", target_os = "macos"))))]
+    let gpu_streaming = false;
 
     #[cfg(any(feature = "cuda", feature = "rocm", all(feature = "metal", target_os = "macos")))]
     let tile_cols = *m.get_one::<usize>("tile-cols").unwrap();
@@ -2559,68 +2551,47 @@ fn main() -> Result<()> {
         anyhow::bail!("empty sketches after filtering");
     }
 
-    if stream {
+    // Explicit CPU streaming skips discovery. Keep streaming even if the GPU is unavailable.
+    let ng = if stream { 0 } else { gpu::available_devices() };
+    if stream || gpu_streaming {
         if pcoa {
-            warn!("--pcoa is incompatible with --stream; skipping PCoA in streaming mode.");
+            warn!("Skipping PCoA in streaming mode.");
         }
         if compress {
-            warn!(
-                "--compress is ignored with --stream; streaming output is already zstd-compressed."
-            );
+            warn!("Ignoring --compress because streaming output is already zstd-compressed.");
         }
-        let out_path_stream: PathBuf = if stream {
-            let p_stream = Path::new(out_file);
-            match p_stream.extension().and_then(|e| e.to_str()) {
-                Some("zst") => p_stream.to_path_buf(),
-                _ => PathBuf::from(format!("{out_file}.zst")),
-            }
-        } else {
-            PathBuf::from(out_file)
+        let path = Path::new(out_file);
+        let out_path_stream = match path.extension().and_then(|e| e.to_str()) {
+            Some("zst") => path.to_path_buf(),
+            _ => PathBuf::from(format!("{out_file}.zst")),
         };
-
-        // Convert to &str for your existing functions
         let out_path_stream_str = out_path_stream.to_string_lossy();
 
-        info!(
-            "Streaming zstd-compressed distance matrix → {}",
-            out_path_stream_str
-        );
-        match &sketches {
-            Sketches::U16(s) => {
-                write_matrix_streaming_zstd_u16(&samples, s, &out_path_stream_str, block, weighted)?
+        if ng == 0 {
+            if gpu_streaming {
+                warn!("No GPU available. Falling back to CPU streaming.");
             }
-            Sketches::U32(s) => {
-                write_matrix_streaming_zstd_u32(&samples, s, &out_path_stream_str, block, weighted)?
-            }
-            Sketches::U64(s) => {
-                write_matrix_streaming_zstd_u64(&samples, s, &out_path_stream_str, block, weighted)?
-            }
-        }
-        info!("Done → {}", out_path_stream_str);
-        return Ok(());
-    }
-
-    // GPU streaming block (metal)
-    #[cfg(all(not(any(feature = "cuda", feature = "rocm")), feature = "metal", target_os = "macos"))]
-    if gpu_streaming {
-        if pcoa {
-            warn!("--pcoa is incompatible with --gpu-streaming; skipping PCoA.");
-        }
-        if compress {
-            warn!("--compress is ignored with --gpu-streaming; output is written as zstd already.");
-        }
-
-        if !disthamming_metal::is_available() {
-            warn!("--gpu-streaming requested but no Metal device found; falling back to normal path.");
-        } else {
-            let out_path_stream: PathBuf = {
-                let p = Path::new(out_file);
-                match p.extension().and_then(|e| e.to_str()) {
-                    Some("zst") => p.to_path_buf(),
-                    _ => PathBuf::from(format!("{out_file}.zst")),
+            info!(
+                "Streaming zstd-compressed distance matrix → {}",
+                out_path_stream_str
+            );
+            match &sketches {
+                Sketches::U16(s) => {
+                    write_matrix_streaming_zstd_u16(&samples, s, &out_path_stream_str, block, weighted)?
                 }
-            };
-            let out_path_stream_str = out_path_stream.to_string_lossy();
+                Sketches::U32(s) => {
+                    write_matrix_streaming_zstd_u32(&samples, s, &out_path_stream_str, block, weighted)?
+                }
+                Sketches::U64(s) => {
+                    write_matrix_streaming_zstd_u64(&samples, s, &out_path_stream_str, block, weighted)?
+                }
+            }
+            info!("Done → {}", out_path_stream_str);
+            return Ok(());
+        }
+
+        #[cfg(all(not(any(feature = "cuda", feature = "rocm")), feature = "metal", target_os = "macos"))]
+        {
             let n = nsamp;
 
             info!(
@@ -2651,41 +2622,9 @@ fn main() -> Result<()> {
                     )?;
                 }
             }
-
-            info!("Done → {}", out_path_stream_str);
-            return Ok(());
         }
-    }
-
-    // GPU streaming block
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
-    if gpu_streaming {
-        if pcoa {
-            warn!("--pcoa is incompatible with --gpu-streaming; skipping PCoA.");
-        }
-        if compress {
-            warn!("--compress is ignored with --gpu-streaming; output is written as zstd already.");
-        }
-
-        #[cfg(feature = "cuda")]
-        let ng = disthamming_gpu::device_count().unwrap_or(0);
-        #[cfg(feature = "rocm")]
-        let ng = amd_devices;
-        if ng == 0 {
-            warn!(
-                "--gpu-streaming requested but no CUDA device found; falling back to normal path."
-            );
-        } else {
-            // pick/path with .zst suffix if none provided
-            let out_path_stream: PathBuf = {
-                let p = Path::new(out_file);
-                match p.extension().and_then(|e| e.to_str()) {
-                    Some("zst") => p.to_path_buf(),
-                    _ => PathBuf::from(format!("{out_file}.zst")),
-                }
-            };
-            let out_path_stream_str = out_path_stream.to_string_lossy();
-
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
+        {
             let n = nsamp;
 
             info!(
@@ -2742,10 +2681,9 @@ fn main() -> Result<()> {
                     )?;
                 }
             }
-
-            info!("Done → {}", out_path_stream_str);
-            return Ok(());
         }
+        info!("Done → {}", out_path_stream_str);
+        return Ok(());
     }
 
     // Pairwise UniFrac (≈ 1 - Jaccard) via normalized Hamming on ID arrays.
@@ -2753,10 +2691,6 @@ fn main() -> Result<()> {
         let n = nsamp;
         #[cfg(any(feature = "cuda", feature = "rocm"))]
         {
-            #[cfg(feature = "cuda")]
-            let ng = disthamming_gpu::device_count().unwrap_or(0);
-            #[cfg(feature = "rocm")]
-            let ng = amd_devices;
             match ng {
                 ng if ng >= 1 => {
                     log::info!(
@@ -2798,10 +2732,7 @@ fn main() -> Result<()> {
                     out
                 }
                 _ => {
-                    #[cfg(feature = "cuda")]
-                    log::info!("CUDA not available (or not enabled). Falling back to CPU.");
-                    #[cfg(feature = "rocm")]
-                    log::info!("Using CPU reference distances (--cpu).");
+                    log::info!("No GPU available. Falling back to CPU.");
 
                     let t2 = Instant::now();
                     let out: Vec<f32> = match &sketches {
@@ -2822,7 +2753,7 @@ fn main() -> Result<()> {
 
         #[cfg(all(not(any(feature = "cuda", feature = "rocm")), feature = "metal", target_os = "macos"))]
         {
-            if disthamming_metal::is_available() {
+            if ng > 0 {
                 log::info!(
                     "Metal device detected ({}). Computing pairwise distances on GPU …",
                     disthamming_metal::device_name().unwrap_or_else(|| "unknown".into())

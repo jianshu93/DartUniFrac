@@ -2,6 +2,8 @@
 
 The optional `rocm` feature builds `dartunifrac-rocm` and `striped_unifrac-rocm` on Linux. Both programs use native HIP kernels. The default GPU target is `gfx942`.
 
+Both programs automatically use the CPU when HIP reports no visible GPUs or device discovery fails. The ROCm runtime (`libamdhip64`) must still be installed for these binaries to start. Once a GPU is selected, computation errors are reported to the caller.
+
 ## Build and check on the MI300A node
 
 Use a GPU allocation with ROCm development tools, Rust nightly, GCC and G++, Git, CMake, pkg-config and Python 3.8 or newer. Run these commands from the root of the `DartUniFrac-GPU` checkout. Adjust the module name and path for your cluster.
@@ -15,7 +17,7 @@ DARTUNIFRAC_BLAS=intel-mkl-static bash scripts/test_mi300.sh
 
 The BLAS feature is for the host PCoA dependency. Use the same BLAS feature as your working build. The script defaults to `openblas-system` if you have system OpenBLAS development files. You can also use `openblas-static`. For a different ROCm installation, set `ROCM_PATH` or `HIPCC`. If needed, run `rustup toolchain install nightly --profile minimal` first. The first build needs access to the pinned Git and Cargo dependencies or a populated cache.
 
-The script builds both programs and checks each HIP run against a forced CPU run. It verifies kernel completion after synchronization, sample order, symmetry, diagonal, finite values and numerical agreement. Expect **52 comparisons** with the `zstd` executable installed or **28 comparisons** without it. The tests include 6, 67 and 133 samples, 65-row host tiles, rectangular streaming tiles, weighted and unweighted distances, all three sketch widths, lengths 2048, 3072 and 3073, and both striped modes. The 2048-element u16 cases require exact numeric equality in the output. Other tolerances are 1e-6 for DartUniFrac and 1e-5 for striped distances.
+The script builds both programs and checks each HIP run against a CPU reference. It sets `HIP_VISIBLE_DEVICES=-1` only for the reference subprocess and checks that the program selected the CPU automatically. It verifies kernel completion after synchronization, sample order, symmetry, diagonal, finite values and numerical agreement. Expect **52 GPU comparisons** with the `zstd` executable installed or **28 GPU comparisons** without it. With `zstd`, the script also checks that CPU streaming fallback exactly matches the in-memory CPU matrix. The tests include 6, 67 and 133 samples, 65-row host tiles, rectangular streaming tiles, weighted and unweighted distances, all three sketch widths, lengths 2048, 3072 and 3073, and both striped modes. The 2048-element u16 cases require exact numeric equality in the output. Other tolerances are 1e-6 for DartUniFrac and 1e-5 for striped distances.
 
 For separate build and compute nodes, run the build on a compatible Linux machine with HIP development tools and run validation inside the GPU allocation.
 
@@ -54,7 +56,7 @@ Look for `ROCm HIP completed hamming_tile_u16_4x4_2048` with `block 16x16, LDS 1
 
 - For u16 sketches of length 2048 the new HIP kernel computes 4×4 distances per thread. A 16×16 workgroup covers a 64×64 output tile. Each slab holds 16 packed 64-bit words per sample with one padding word in shared memory. Partial tiles have guarded loads and stores. In-memory launches skip workgroups wholly below the strict upper triangle. Streaming launches compute both halves.
 - In-memory workers borrow the input sketches, process larger jobs first and reuse scratch buffers. Each job owns nonoverlapping matrix segments. Rayon normalizes weighted distances and mirrors the upper triangle with a blocked 32×32 CPU transpose. Partial tiles transfer only the used part of the device buffer. These host changes are shared by the ROCm and CUDA paths. The CUDA kernels and launch geometry are unchanged.
-- The base Hamming kernels remain available for u16, u32 and u64 sketches. The original CPU tree traversal, sketching, weighted transformation and output formats are retained. Use `--gpu-streaming` for compressed GPU output or `--cpu` for a reference. The separate `--streaming` option uses the CPU writer.
+- The base Hamming kernels remain available for u16, u32 and u64 sketches. The original CPU tree traversal, sketching, weighted transformation and output formats are retained. With `--gpu-streaming`, a missing GPU selects the CPU streaming writer and keeps the compressed `.zst` output. The `--streaming` option uses this writer without probing HIP.
 - The included `striped_unifrac-rocm` handles unweighted and normalized weighted striped distances. The weighted path uses one device with a full f32 matrix. Generalized, variance-adjusted and raw-count weighted modes use the CPU.
 
 ## Runtime settings

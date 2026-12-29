@@ -213,11 +213,6 @@ fn choose_tile(pso: &ComputePipelineState, max_smem: usize) -> Result<Tile> {
     Ok(Tile { x, y, bk, stride, smem })
 }
 
-/// true if this machine has a metal device we can use.
-pub fn is_available() -> bool {
-    Device::system_default().is_some()
-}
-
 /// name of the metal device, for logging.
 pub fn device_name() -> Option<String> {
     Device::system_default().map(|d| d.name().to_string())

@@ -19,6 +19,7 @@ use cudarc::driver::{CudaContext as GpuContext, CudaSlice as DeviceSlice, Launch
 use crate::rocm::{GpuContext, DeviceSlice, LaunchConfig};
 use anyhow::{bail, Context, Result};
 use bitvec::{order::Lsb0, vec::BitVec};
+use crate::gpu::device_count;
 use log::info;
 use rayon::prelude::*;
 use std::ptr::NonNull;
@@ -53,11 +54,6 @@ impl Default for GpuOptions {
         }
     }
 }
-
-pub fn device_count() -> Result<usize> {
-    Ok(GpuContext::device_count()? as usize)
-}
-
 
 // Public API: Unweighted GPU
 

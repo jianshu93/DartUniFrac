@@ -232,7 +232,10 @@ dartunifrac -t ./data/ASVs_aligned.tre -b ./data/ASVs_counts.biom -m dmh -s 2048
 
 ```
 
-## GPU support (DartUniFrac-GPU branch, Linux only)
+## GPU support (DartUniFrac-GPU branch)
+
+The ROCm, CUDA and Metal builds of `dartunifrac` and `striped_unifrac` automatically use the CPU if no GPU is detected. With `--gpu-streaming`, DartUniFrac falls back to CPU streaming and keeps the compressed `.zst` output.
+
 ### Pre-built binary
 
 ```bash

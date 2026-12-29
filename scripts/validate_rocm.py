@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare ROCm and forced CPU results from the same DartUniFrac build."""
+"""Compare ROCm and automatic CPU fallback results from the same DartUniFrac build."""
 
 import argparse
 import math
@@ -49,9 +49,10 @@ def read_matrix(path, n):
 
 def run(binary, args, path, n, cpu=False, kernel="auto"):
     cmd = [str(binary), *args, "-T", "2", "-o", str(path)]
-    if cpu:
-        cmd.append("--cpu")
     env = dict(os.environ, RUST_LOG="info", DARTUNIFRAC_ROCM_KERNEL=kernel)
+    if cpu:
+        # Hide GPUs only in the reference subprocess. Preserve the job allocation.
+        env["HIP_VISIBLE_DEVICES"] = "-1"
     # Exercise multi-tile assembly without allocating a large matrix.
     if binary.name == DART and args[args.index("-s") + 1] == "2048":
         env["DARTUNIFRAC_ROCM_TILE_ROWS"] = "65"
@@ -63,8 +64,15 @@ def run(binary, args, path, n, cpu=False, kernel="auto"):
     log = result.stderr
     if result.returncode:
         raise RuntimeError(f"{' '.join(cmd)} exited {result.returncode}\n{log}")
-    if cpu and "ROCm HIP" in log:
-        raise RuntimeError(f"Unexpected ROCm execution with --cpu for {' '.join(cmd)}\n{log}")
+    if cpu:
+        if binary.name == STRIPED:
+            marker = "Using CPU striped implementation"
+        elif "--gpu-streaming" in args:
+            marker = "Falling back to CPU streaming"
+        else:
+            marker = "pairwise distances (CPU)"
+        if marker not in log or "ROCm HIP completed " in log:
+            raise RuntimeError(f"Could not verify CPU fallback for {' '.join(cmd)}\n{log}")
     if not cpu and ("ROCm HIP completed " not in log or "falling back" in log.lower()):
         raise RuntimeError(f"Could not verify ROCm execution for {' '.join(cmd)}\n{log}")
     if not cpu:
@@ -152,6 +160,11 @@ def main():
                         atol = 1e-5  # GPU f32 accumulation vs CPU f64.
                     prefix = tmp / label.replace(" ", "_")
                     cpu = run(binary, args, prefix.with_suffix(".cpu.tsv"), n, cpu=True)
+                    if opts.streaming and bits:
+                        path = prefix.with_suffix(".cpu.tsv.zst")
+                        fallback = run(binary, args + ["--gpu-streaming"], path, n, cpu=True)
+                        if fallback != cpu:
+                            raise ValueError(f"{label} CPU streaming fallback changed the matrix")
                     variants = ("auto", "legacy") if k == 2048 and bits == 16 else ("auto",)
                     for kernel in variants:
                         case = f"{label} {kernel}" if bits else label

@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use cudarc::driver::{
     CudaContext as GpuContext, CudaSlice as DeviceSlice, DeviceRepr, LaunchConfig, PushKernelArg,
 };
+use crate::gpu::device_count;
 use log::info;
 use rayon::prelude::*;
 use std::collections::BTreeMap;
@@ -81,11 +82,6 @@ impl SketchElem for u64 {
 
 #[cfg(feature = "cuda")]
 const KERNEL_SRC: &str = include_str!("kernels/hamming.hip");
-
-/// How many GPU devices are visible.
-pub fn device_count() -> Result<usize> {
-    Ok(GpuContext::device_count()? as usize)
-}
 
 /// A register tile changes the number of outputs per workgroup independently
 /// of its thread count. Keep kernel selection, LDS and grid geometry together.

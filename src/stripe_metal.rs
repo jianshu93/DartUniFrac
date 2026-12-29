@@ -185,11 +185,6 @@ fn thread_shape(pso: &ComputePipelineState) -> Result<(usize, usize)> {
     Ok((x, (threads / x).max(1)))
 }
 
-/// true if this machine has a metal device we can use.
-pub fn is_available() -> bool {
-    Device::system_default().is_some()
-}
-
 pub fn unifrac_striped_unweighted_metal(
     post: &[usize],
     kids: &[Vec<usize>],

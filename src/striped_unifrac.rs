@@ -43,6 +43,7 @@ use succparen::{
 use std::simd::Simd;
 
 
+mod gpu;
 #[cfg(feature = "rocm")]
 mod rocm;
 
@@ -63,25 +64,6 @@ use crate::stripe_cu::{
     unifrac_striped_unweighted_gpu,
     unifrac_striped_weighted_gpu,
 };
-
-#[cfg(not(feature = "rocm"))]
-fn gpu_available() -> bool {
-    #[cfg(feature = "cuda")]
-    {
-        stripe_cu::device_count().unwrap_or(0) > 0
-    }
-    #[cfg(all(not(feature = "cuda"), feature = "metal", target_os = "macos"))]
-    {
-        stripe_metal::is_available()
-    }
-    #[cfg(all(
-        not(feature = "cuda"),
-        not(all(feature = "metal", target_os = "macos"))
-    ))]
-    {
-        false
-    }
-}
 
 const UNIFRAC_CITATIONS: &str = r#"
 Citations:
@@ -1572,10 +1554,6 @@ fn main() -> Result<()> {
                 .required(false)
                 .multiple(false),
         );
-    #[cfg(feature = "rocm")]
-    let cmd = cmd.arg(Arg::new("cpu").long("cpu")
-        .help("Use the CPU for reference distances without querying HIP")
-        .action(ArgAction::SetTrue));
     let m = cmd.get_matches();
 
     let tree_file = m.get_one::<String>("tree").unwrap();
@@ -1605,16 +1583,8 @@ fn main() -> Result<()> {
         .build_global()
         .unwrap();
 
-
-    #[cfg(not(feature = "rocm"))]
-    let use_gpu = gpu_available();
-    #[cfg(feature = "rocm")]
-    let use_gpu = if m.get_flag("cpu") || generalized || variance_adjusted || (weighted && raw_counts) {
-        false
-    } else {
-        rocm::require_devices()?;
-        true
-    };
+    let gpu_supported = !generalized && !variance_adjusted && !(weighted && raw_counts);
+    let use_gpu = gpu_supported && gpu::available_devices() > 0;
 
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     let gpu_opts = GpuOptions {

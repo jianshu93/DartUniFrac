@@ -57,17 +57,6 @@ fn check(code: c_int, operation: &'static str) -> Result<()> {
     Ok(())
 }
 
-pub fn require_devices() -> Result<usize> {
-    let n = GpuContext::device_count().context(
-        "AMD GPU discovery failed. Check your ROCm installation and access to /dev/kfd and /dev/dri"
-    )?;
-    ensure!(
-        n > 0,
-        "No AMD GPU visible to HIP. Check the GPU allocation and ROCR_VISIBLE_DEVICES, or select --cpu."
-    );
-    Ok(n as usize)
-}
-
 // No Send/Sync: HIP device selection is local to the calling host thread.
 pub struct GpuContext {
     device: usize,
