@@ -89,7 +89,10 @@ fn portable_sketches_do_not_depend_on_the_other_samples_in_the_call() {
     // above would pass for the wrong reason.
     let a = build_sketches(&star_tree(), &two, &params(true, false), "").unwrap();
     let b = build_sketches(&star_tree(), &three, &params(true, false), "").unwrap();
-    assert_ne!((&a.sketches[0], &a.sketches[1]), (&b.sketches[0], &b.sketches[1]));
+    assert_ne!(
+        (&a.sketches[0], &a.sketches[1]),
+        (&b.sketches[0], &b.sketches[1])
+    );
 }
 
 /// `col_sums` is the caller's, not something to recompute from `Table`. On a
@@ -218,7 +221,10 @@ fn every_sketch_has_length_k() {
         col_sums: vec![1.0, 3.0],
     };
     for method in [Method::Dmh, Method::Tmh, Method::Ers] {
-        let p = SketchParams { method, ..params(true, true) };
+        let p = SketchParams {
+            method,
+            ..params(true, true)
+        };
         let got = build_sketches(&star_tree(), &table, &p, "").unwrap();
         for sk in &got.sketches {
             assert_eq!(sk.len(), p.k, "{method:?} returned a short sketch");
@@ -389,7 +395,10 @@ fn presence_mode_accepts_an_empty_value_array_and_ignores_values_entirely() {
     let a = build_sketches(&tree, &with_ones, &p, "").expect("ones");
     let b = build_sketches(&tree, &without, &p, "").expect("empty value");
     let c = build_sketches(&tree, &with_junk, &p, "").expect("junk values");
-    assert_eq!(a, b, "presence mode must not depend on value[] being present");
+    assert_eq!(
+        a, b,
+        "presence mode must not depend on value[] being present"
+    );
     assert_eq!(a, c, "presence mode must not depend on value[] contents");
 }
 
