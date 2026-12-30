@@ -18,7 +18,7 @@ rust-version = "1.85"
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-keywords = ["unifrac", "phylogenetic", "MinHash", "Jaccard"]
+keywords = ["unifrac", "phylogeny", "MinHash", "Jaccard"]
 
 [dependencies]
 # The sketchers themselves. 0.1.8 is a wasm floor, not a preference: earlier
@@ -26,9 +26,9 @@ keywords = ["unifrac", "phylogenetic", "MinHash", "Jaccard"]
 # emscripten, so they cannot compile for that target at all. Its `mixed_tab`
 # feature must stay off — it swaps the tabulation hash and would change every
 # sketch this crate has ever produced.
-dartminhash = "0.1.8"
+dartminhash = "0.1.9"
 # Per-sample parallelism. Proven on wasm32-unknown-emscripten.
-rayon = "1.10"
+rayon = "1.12"
 # Facade only; a no-op unless the binary installs a logger.
 log = "0.4"
 

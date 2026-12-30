@@ -24,7 +24,7 @@ jobs:
     env:
       # rust-toolchain.toml pins nightly for the binary's anndists dependency.
       # This crate is required to build on stable, and RUSTUP_TOOLCHAIN takes
-      # precedence over the toolchain file.
+      # precedence over the toolchain file. 
       RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@v4

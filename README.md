@@ -84,6 +84,24 @@ Cuda compilation tools, release 12.3, V12.3.52
 Build cuda_12.3.r12.3/compiler.33281558_0
 ```
 
+## AMD GPU support
+In the DartUniFrac-GPU branch, support for AMD GPU was also added since v0.3.3. We do not provide a bioconda install option because AMD GPU requires the rocm compiler, which the bioconda channel does not have good support. However, you can always compile from source. The code was tested on a AMD Instinct MI300A machine.
+
+```bash
+## First, make sure you ahve ROCM installed, v7.0.0 was tested
+## Check you device information:
+
+rocm-smi
+
+## test if hio compiler is available
+which hipcc
+
+cargo +nightly build --release --bins --features intel-mkl-static,stdsimd,rocm
+./target/release/dartunifrac-rocm -h
+
+```
+
+
 Run on example data (1,186 samples, ~100,000 taxa)
 ```bash
 wget https://github.com/jianshu93/DartUniFrac/releases/download/v0.2.3/GWMC_16S_otutab.biom
