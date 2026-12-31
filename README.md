@@ -90,12 +90,9 @@ In the DartUniFrac-GPU branch, support for AMD GPU was also added since v0.3.3. 
 ```bash
 ## First, make sure you ahve ROCM installed, v7.0.0 was tested
 ## Check you device information:
-
 rocm-smi
-
 ## test if hio compiler is available
 which hipcc
-
 ## clone first and switch to the DartUniFrac-GPU branch
 git clone https://github.com/jianshu93/DartUniFrac.git
 cd DartUuniFrac
@@ -135,7 +132,7 @@ dartunifrac-cuda -t ./GWMC_rep_seqs_all.tre -b ./GWMC_16S_otutab.biom --weighted
 dartunifrac-metal -t ./GWMC_rep_seqs_all.tre -b ./GWMC_16S_otutab.biom --weighted -m dmh -s 2048 -o unifrac_unweighted.tsv
 
 ## AMD GPU
-dartunifrac-rocm-t ./GWMC_rep_seqs_all.tre -b ./GWMC_16S_otutab.biom --weighted -m dmh -s 2048 -o unifrac_unweighted.tsv
+dartunifrac-rocm -t ./GWMC_rep_seqs_all.tre -b ./GWMC_16S_otutab.biom --weighted -m dmh -s 2048 -o unifrac_unweighted.tsv
 
 ```
 
