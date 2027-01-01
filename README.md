@@ -91,7 +91,7 @@ In the DartUniFrac-GPU branch, support for AMD GPU was also added since v0.3.3. 
 ## First, make sure you ahve ROCM installed, v7.0.0 was tested
 ## Check you device information:
 rocm-smi
-## test if hio compiler is available
+## test if hip compiler is available
 which hipcc
 ## clone first and switch to the DartUniFrac-GPU branch
 git clone https://github.com/jianshu93/DartUniFrac.git
